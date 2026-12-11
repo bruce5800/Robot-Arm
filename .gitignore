@@ -1,0 +1,44 @@
+# Local Python and editor state
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+.DS_Store
+.env
+.env.*
+!.env.example
+
+# Installed/generated frontend files (keep package/pnpm lockfiles)
+node_modules/
+dist/
+.vite/
+*.log
+
+# Local calibration, devices and observations; retain templates
+configs/*.local.json
+configs/*.bak
+configs/hardware_state.last_observed.json
+
+# Data/model artifacts, not source-controlled; preserve directory guides
+data/diagnostics/**
+!data/diagnostics/README.md
+data/demonstrations/**
+!data/demonstrations/README.md
+datasets/**
+!datasets/README.md
+runs/**
+!runs/README.md
+checkpoints/**
+!checkpoints/README.md
+
+# Local backups/generated caches and large third-party downloads
+archive/snapshots/
+archive/backups/
+archive/generated_cache/
+archive/legacy_misc/
+vendor/drivers/*.ZIP
+vendor/drivers/*.zip
+docs/reference/feetech_20250301/
+vendor/feetech_python_reference/

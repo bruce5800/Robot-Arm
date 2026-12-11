@@ -1,0 +1,95 @@
+# 双臂遥操作与行为克隆准备
+
+本项目负责教师/学生机械臂联调、示教采集与行为克隆准备。已有教师只读双相机采集、带来源校验的数据转换及离线BC基线训练入口；已通过真实数据小样本检查，**尚未完成全量正式训练或产出可部署策略**。双臂带运动采集与实机推理仍需单独验收，诊断日志不能直接当训练集。
+
+## 目录
+
+| 目录 | 用途 |
+| --- | --- |
+| `apps/teacher_playground/` | 教师端只读串口桥接与3D可视化 |
+| `apps/student_playground/` | 学生端读回、受限单轴控制与可视化 |
+| `apps/data_preview/` | 本地只读示教数据回放页面，无前端构建依赖 |
+| `scripts/calibration/` | ID与中位标定；可能写EEPROM，非日常采集入口 |
+| `scripts/monitor/` | 舵机角度监视 |
+| `scripts/collection/` | V1 episode采集与离线校验，默认纯模拟 |
+| `scripts/preview/` | 只读数据预览服务，不连接任何硬件 |
+| `scripts/training/` | 教师未来轨迹转换/核验、NumPy加载与离线双相机BC基线 |
+| `scripts/teleop/` | 高频六轴位置跟随，默认只读 |
+| `configs/` | 真实本机配置、未标定模板、未来采集配置草案 |
+| `tests/` | 仅离线单元测试与模拟配置 |
+| `data/diagnostics/` | 已有硬件诊断日志、摄像头测试照片 |
+| `data/demonstrations/` | 原始示教episode、模拟记录及未完成/丢弃记录 |
+| `datasets/` | 转换、校验后的离线派生训练数据，原始记录不改写 |
+| `runs/`、`checkpoints/` | 未来训练输出与策略权重 |
+| `docs/` | 使用说明、硬件状态、BC准备清单、厂家资料 |
+| `vendor/` | 随附SDK、厂家参考源码和USB驱动，保留原许可证 |
+| `archive/` | 历史实体调参脚本、旧配置/脚本、整理前源码快照 |
+
+旧的 `资料/`、根目录 `teacher_playground/`、`student_playground/` 已移除，**不提供旧路径兼容**。外部示例仓库 `/Users/lizhuolun/Desktop/Embodied-AI/代码` 未改动。
+
+## 安装与离线检查
+
+```bash
+cd "/Users/lizhuolun/Desktop/机械臂"
+# 当前已有 .venv；新机器才需要 python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python scripts/check_repo.py
+.venv/bin/python scripts/run_tests.py
+```
+
+测试入口会禁止创建真实串口，不连接机械臂、不开摄像头。不要用“遍历执行全部Python文件”的方式测试。
+
+前端每个应用保留自己的锁文件；使用npm时执行 `npm ci`。本机学生端node_modules沿用教师端的相对软链接，源码路径已同步修正；未删除或重新安装依赖，也未替换锁文件。
+
+```bash
+npm --prefix apps/teacher_playground run build
+npm --prefix apps/student_playground run build
+```
+
+## 活动入口
+
+| 功能 | 入口 | 硬件影响 |
+| --- | --- | --- |
+| 教师页面 | `apps/teacher_playground/teacher_bridge.py` | 串口只读；页面5173，桥接8766 |
+| 学生页面 | `apps/student_playground/student_bridge.py` | 默认只读，明确解锁后可单轴运动；页面5174，桥接8767 |
+| 六轴跟随 | `scripts/teleop/six_axis_follow.py` | 默认只读；`--enable-motion` 后控制六轴 |
+| 角度监视GUI | `scripts/monitor/servo_angles.py` | 串口读取 |
+| ID标定GUI | `scripts/calibration/calibrate_ids.py` | 写入ID |
+| 中位/P参数GUI | `scripts/calibration/calibrate_mid.py` | 修改标定或P参数，可能写EEPROM |
+| 学生范围标定GUI | `scripts/calibration/calibrate_student_range.py` / `启动学生范围标定.command` | 只读学生位置；报告与应用分离，不写舵机参数 |
+
+六轴脚本和学生桥接默认读取 `configs/robot.local.json`。教师桥接的端口仍由 `--port` 指定/其原默认值提供；未为了整理而改变原控制行为。
+
+先运行 `--help` 查看参数。实际接硬件前阅读 [硬件状态与风险](docs/hardware_status.md) 和 [遥操作说明](docs/teleoperation.md)。未完成保持能力验证前，不把已有安全范围或 `verified=true` 当成多轴防碰撞认证。
+
+手动测量学生六轴最小/最大读数：双击`启动学生范围标定.command`，支撑好臂身、关闭扭矩并退出串口占用程序后再开始。工具不自动运动；保存报告不改变当前配置，明确审阅确认后才应用新`student_range`并将`verified`置false。见 [范围标定说明](docs/student_range_calibration.md)。
+
+ID5现单独作为整圈模角轴处理，正常跨零不再误报，另记录展开角与绕线预算；界面可载入/离线重处理已有报告。只读报警不等于物理制动，旧运动执行器尚未验证整圈跨零，因此拒绝对该模式使能。
+
+## 桌面可视化采集
+
+双击根目录 `启动采集界面.command`，默认模拟模式。界面提供双相机预览、六轴读数、开始/停止、成功/失败保存和重录；保持教师端只读。见 [界面说明](docs/collection_gui.md)。
+
+## 采集器
+
+教师端只读＋手外/手上双相机已实现并完成短时实机只读诊断：见 [双相机教师采集说明](docs/teacher_dual_collection.md)。默认模拟，真实模式不打开学生端或发送动作。
+
+原V1双臂遥操作采集的使用方法、数据格式和安全限制见 [采集器说明](docs/data_collection_v1.md)。默认simulate，不打开硬件。真实模式须显式指定相机，运动另需 `--enable-motion`；可选依赖在 `requirements-collection.txt`。
+
+## 采集数据预览
+
+双击根目录 `启动数据预览.command`，然后打开 <http://127.0.0.1:8780/>。页面可筛选记录、同步回放已保存的双相机图像、逐帧检查六轴轨迹及执行离线格式校验。它只读本地文件，不连接串口或摄像头，不修改记录。详见 [数据预览说明](docs/data_preview.md)。
+
+## 后续行为克隆
+
+当前数据为`datasets/teacher_bc_v2/`，已应用第二轮学生范围并保留ID5绕线声明，冻结沿用80/10/10划分。双击`启动克隆训练检查.command`可运行默认8样本/200步离线检查；显式`--mode train`才执行全量训练，不连接机械臂。环境、数据来源、正式入口与限制见 [第一版训练说明](docs/bc_training_v1.md)。
+
+首版离线转换入口：`.venv/bin/python scripts/training/prepare_teacher_dataset.py`。为成功教师演示生成整episode划分、因果观测与16步未来轨迹标签；越界窗口明确排除，不修改原始数据或自动扩大限位。当前不是已发送学生动作格式，也没有完成全量正式训练，详见 [首版训练数据说明](docs/teacher_bc_v1.md)。
+
+按 [行为克隆准备清单](docs/behavior_cloning_readiness.md) 完成：可靠遥操作 → 相机视野与时间对齐 → episode录制/回放检查 → 数据集校验 → 离线训练 → 独立安全推理层。
+
+## 版本与来源
+
+本目录整理前没有 `.git`；此次不初始化Git、不提交、不推送。已补 `.gitignore`，忽略虚拟环境、依赖、构建、机器配置、原始数据和权重。该目录不会自动继承相邻示例仓库的版本管理。
+
+迁移映射见 [整理清单](docs/reorganization_manifest_2026-11-27.json)。原项目源码快照为 `archive/snapshots/project_sources_before_reorganization_2026-11-27.zip`；实际日志与原始厂商资料完整保留。

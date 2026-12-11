@@ -1,0 +1,108 @@
+{
+  "teacher_port": "MOCK_TEACHER",
+  "student_port": "MOCK_STUDENT",
+  "joints": [
+    {
+      "id": 1,
+      "name": "底座",
+      "teacher_zero": 2053,
+      "student_zero": 2052,
+      "direction": 1,
+      "scale": 1.0,
+      "teacher_range": [
+        987,
+        3081
+      ],
+      "student_range": [
+        1007,
+        3061
+      ],
+      "verified": true
+    },
+    {
+      "id": 2,
+      "name": "肩部",
+      "teacher_zero": 3111,
+      "student_zero": 3162,
+      "direction": 1,
+      "scale": 1.0,
+      "teacher_range": [
+        920,
+        3200
+      ],
+      "student_range": [
+        940,
+        3200
+      ],
+      "verified": true
+    },
+    {
+      "id": 3,
+      "name": "肘部",
+      "teacher_zero": 2391,
+      "student_zero": 2382,
+      "direction": 1,
+      "scale": 1.0,
+      "teacher_range": [
+        920,
+        3166
+      ],
+      "student_range": [
+        940,
+        3146
+      ],
+      "verified": true
+    },
+    {
+      "id": 4,
+      "name": "腕俯仰",
+      "teacher_zero": 1605,
+      "student_zero": 1585,
+      "direction": 1,
+      "scale": 1.0,
+      "teacher_range": [
+        904,
+        3234
+      ],
+      "student_range": [
+        904,
+        3234
+      ],
+      "verified": true
+    },
+    {
+      "id": 5,
+      "name": "腕旋转",
+      "teacher_zero": 2180,
+      "student_zero": 2062,
+      "direction": 1,
+      "scale": 1.0,
+      "teacher_range": [
+        1,
+        4095
+      ],
+      "student_range": [
+        1,
+        4095
+      ],
+      "verified": true
+    },
+    {
+      "id": 6,
+      "name": "夹爪",
+      "teacher_zero": 2042,
+      "student_zero": 2021,
+      "direction": 1,
+      "scale": 1.0,
+      "teacher_range": [
+        2042,
+        3177
+      ],
+      "student_range": [
+        2020,
+        3157
+      ],
+      "verified": true
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>示教数据 · 回放与检查</title><link rel="stylesheet" href="/styles.css"></head>
+<body>
+<aside class="sidebar">
+  <div class="brand"><span class="brand-icon">◉</span><div>DEMO STUDIO<small>示教数据工作台</small></div></div>
+  <div class="local-tag">本地文件 · 只读预览</div>
+  <section class="collection-summary"><strong id="total-count">—</strong><span>条采集记录</span><small id="success-count">正在读取本地数据</small></section>
+  <label class="sr-only" for="search">搜索episode</label><input id="search" placeholder="搜索任务或记录编号…" type="search">
+  <div class="filter-row"><label for="filter">筛选</label><select id="filter"><option value="all">全部记录</option><option value="success">成功</option><option value="failure">失败</option><option value="pending">待审核 / 异常</option><option value="discarded">已丢弃</option><option value="synthetic">模拟数据</option></select><button id="reload" class="icon-button" title="重新扫描本地目录">刷新</button></div>
+  <nav id="episode-list" aria-label="采集记录列表"><p class="muted">正在加载…</p></nav>
+  <footer>不连接机械臂或摄像头<br>不修改原始图像、标签或轨迹</footer>
+</aside>
+<main>
+  <header class="topbar"><span>数据集 / episode回放</span><span class="readonly">READ ONLY</span></header>
+  <div id="empty" class="empty"><div class="empty-symbol">▧</div><h1>检查每一次示教</h1><p>选择左侧记录，同步回放双视角，检查轨迹与时间对齐。</p></div>
+  <article id="detail" hidden>
+    <section class="heading"><div><div class="eyebrow">RECORDED DEMONSTRATION</div><h1 id="task">—</h1><p id="episode-id" class="mono">—</p></div><div class="heading-actions"><span id="label" class="badge">—</span><button id="validate">检查数据</button></div></section>
+    <section id="warnings" class="notice" hidden></section>
+    <section class="metrics"><div><span>可读样本</span><strong id="metric-frames">—</strong></div><div><span>实际采样跨度</span><strong id="metric-duration">—</strong></div><div><span>实测采样率</span><strong id="metric-rate">—</strong></div><div><span>数据来源</span><strong id="metric-source">—</strong></div></section>
+    <section class="views"><div class="camera-card"><div class="card-heading"><span>手外视角 <small>WORKSPACE</small></span><span id="workspace-status" class="camera-meta">—</span></div><div class="image-stage"><img id="workspace-image" alt="当前样本的手外图像"><span id="workspace-error" class="image-error" hidden>此样本没有可用手外图像</span></div><div id="workspace-info" class="camera-footer">—</div></div><div class="camera-card"><div class="card-heading"><span>手上视角 <small>WRIST</small></span><span id="wrist-status" class="camera-meta">—</span></div><div class="image-stage"><img id="wrist-image" alt="当前样本的手上图像"><span id="wrist-error" class="image-error" hidden>此样本没有可用手上图像</span></div><div id="wrist-info" class="camera-footer">—</div></div></section>
+    <section class="trajectory card"><div class="card-heading"><div><span id="state-title">教师六轴轨迹</span><small>点击轨迹定位到对应样本</small></div><select id="units" aria-label="轨迹单位"><option value="relative">相对首帧 °</option><option value="ticks">原始刻度</option></select></div><div id="legend" class="legend"></div><canvas id="chart" aria-label="六轴位置随时间变化的曲线"></canvas><div id="joint-values" class="joint-values"></div></section>
+    <section class="quality-grid"><div class="card"><h2>当前样本 · 时间与动作</h2><dl id="sample-info"></dl></div><div class="card"><h2>记录信息与质量检查</h2><dl id="episode-info"></dl><div id="validation-result" class="validation-note">尚未执行离线格式校验。成功标签是人工标注，不等于自动验收。</div></div></section>
+    <div class="transport"><div class="transport-buttons"><button id="prev">上一帧</button><button id="play" class="primary">播放</button><button id="next">下一帧</button></div><div class="scrubber"><input id="timeline" type="range" min="0" max="0" value="0" aria-label="样本时间轴"><div><span id="position">0 / 0</span><span id="time">0.000 / 0.000 s</span></div></div><select id="speed" aria-label="播放速度"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select></div>
+  </article>
+  <div id="global-error" class="global-error" role="alert" hidden></div>
+</main>
+<script src="/app.js" defer></script>
+</body></html>

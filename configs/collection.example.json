@@ -1,0 +1,22 @@
+{
+  "status": "design_only_recorder_not_implemented",
+  "robot_config": "configs/robot.local.json",
+  "camera_config": "configs/cameras.example.json",
+  "output_dir": "data/demonstrations",
+  "requested_sample_hz": 20,
+  "timestamp_clock": "monotonic_ns",
+  "joint_order": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6
+  ],
+  "raw_position_unit": "encoder_ticks_4096_per_revolution",
+  "action_source": "student_goal_actually_sent",
+  "safety": {
+    "explicit_motion_confirmation_required": true,
+    "do_not_override_robot_limits": true
+  }
+}

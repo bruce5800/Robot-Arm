@@ -1,0 +1,3 @@
+# Offline conversion/NumPy reader only; does not install a model training stack.
+-r requirements-collection.txt
+numpy>=1.26

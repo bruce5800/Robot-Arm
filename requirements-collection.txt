@@ -1,0 +1,3 @@
+-r requirements.txt
+# Optional camera backend, imported only in explicit hardware mode.
+opencv-python

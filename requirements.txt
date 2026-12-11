@@ -1,0 +1,2 @@
+# Active Python scripts; tkinter is supplied by the Python distribution.
+pyserial==3.5

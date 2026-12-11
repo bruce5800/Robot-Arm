@@ -1,0 +1,16 @@
+{
+  "status": "design_only_not_consumed",
+  "cameras": [
+    {
+      "name": "workspace",
+      "backend": "avfoundation",
+      "device_name": "USB摄像头",
+      "width": 640,
+      "height": 480,
+      "requested_fps": 30,
+      "device_index_stable": false,
+      "single_frame_test_passed": true,
+      "stream_timing_validated": false
+    }
+  ]
+}

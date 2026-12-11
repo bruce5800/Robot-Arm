@@ -1,0 +1,3 @@
+-r requirements-training-data.txt
+# Local CNN future-trajectory BC baseline; no pretrained download or hardware runtime.
+torch==2.15.0

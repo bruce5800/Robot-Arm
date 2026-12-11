@@ -1,0 +1,72 @@
+{
+  "teacher_port": "/dev/cu.REPLACE_TEACHER",
+  "student_port": "/dev/cu.REPLACE_STUDENT",
+  "joints": [
+    {
+      "id": 1,
+      "name": "底座",
+      "teacher_zero": null,
+      "student_zero": null,
+      "direction": 1,
+      "scale": 1.0,
+      "teacher_range": null,
+      "student_range": null,
+      "verified": false
+    },
+    {
+      "id": 2,
+      "name": "肩部",
+      "teacher_zero": null,
+      "student_zero": null,
+      "direction": 1,
+      "scale": 1.0,
+      "teacher_range": null,
+      "student_range": null,
+      "verified": false
+    },
+    {
+      "id": 3,
+      "name": "肘部",
+      "teacher_zero": null,
+      "student_zero": null,
+      "direction": 1,
+      "scale": 1.0,
+      "teacher_range": null,
+      "student_range": null,
+      "verified": false
+    },
+    {
+      "id": 4,
+      "name": "腕俯仰",
+      "teacher_zero": null,
+      "student_zero": null,
+      "direction": 1,
+      "scale": 1.0,
+      "teacher_range": null,
+      "student_range": null,
+      "verified": false
+    },
+    {
+      "id": 5,
+      "name": "腕旋转",
+      "teacher_zero": null,
+      "student_zero": null,
+      "direction": 1,
+      "scale": 1.0,
+      "teacher_range": null,
+      "student_range": null,
+      "verified": false
+    },
+    {
+      "id": 6,
+      "name": "夹爪",
+      "teacher_zero": null,
+      "student_zero": null,
+      "direction": 1,
+      "scale": 1.0,
+      "teacher_range": null,
+      "student_range": null,
+      "verified": false
+    }
+  ]
+}

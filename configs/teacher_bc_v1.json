@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "task": "pick_and_place",
+  "grid_hz": 20,
+  "horizon_steps": 16,
+  "max_source_gap_ms": 120,
+  "max_observation_age_ms": 100,
+  "max_image_age_ms": 150,
+  "max_camera_skew_ms": 100,
+  "split_fractions": [0.8, 0.1, 0.1],
+  "split_order": "chronological_episode_id",
+  "boundary_policy": "reject_window_without_clipping",
+  "image_size_hw": [192, 256],
+  "minimum_normalization_std_rad": 0.01,
+  "camera_channels": {
+    "workspace": {
+      "source_name": "wrist",
+      "rotation_clockwise_deg": 180,
+      "expected_device_unique_id": "0x11100001e450209"
+    },
+    "wrist": {
+      "source_name": "workspace",
+      "rotation_clockwise_deg": 0,
+      "expected_device_unique_id": "0x11200000c456320"
+    }
+  },
+  "camera_mapping_basis": "2026-12-11 offline visual audit; derived dataset only; verify views again before deployment",
+  "deployment_verified": false
+}
