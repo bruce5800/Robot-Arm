@@ -51,6 +51,12 @@ class ValidationAnalysisTests(unittest.TestCase):
         self.assertAlmostEqual(result['repeated_first_target_pair_mean_difference_deg'],1)
         self.assertFalse(result['input_state_age_is_a_model_feature'])
         self.assertEqual(rows[0]['future_reference_rad'],[[0]*6])
+        rows[1]['source_frame_index'] = 1
+        for i, row in enumerate(rows):
+            row['anchor_index'] = i
+        actual = m.timing_diagnostics(rows)
+        self.assertEqual(actual['extra_grid_anchors_reusing_same_input'], 0)
+        self.assertIn('Actual source-prepared', actual['note'])
 
     def test_completed_run_analysis_freezes_model_and_never_opens_test(self):
         torch.set_num_threads(1)

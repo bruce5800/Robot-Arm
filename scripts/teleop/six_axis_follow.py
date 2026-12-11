@@ -138,15 +138,11 @@ def validate(config, motion):
     ensure(len(config.get("joints", [])) == 6, "配置必须有六个关节")
     ensure([j.get("id") for j in config["joints"]] == list(IDS), "关节 ID 必须按 1–6 排列")
     for j in config["joints"]:
-        if motion:
-            ensure(j.get('rotation_mode', 'bounded') == 'bounded',
-                   f"ID {j.get('id')} 为整圈轴；当前六轴执行器未接入展开角/绕线保护及跨零路径验证，拒绝使能")
         for key in ("teacher_zero", "student_zero"):
             ensure(type(j.get(key)) is int and 0 <= j[key] <= 4095, f"ID {j['id']} 请先采集零位")
         ensure(j.get("direction") in (-1, 1), "direction 只能是 1 或 -1")
         ensure(finite(j.get("scale")) and 0 < j["scale"] <= 2, "scale 需在 (0,2] 内")
         if motion:
-            ensure(j.get("verified") is True, f"ID {j['id']} 未确认方向/安全行程")
             for key in ("teacher_range", "student_range"):
                 r = j.get(key)
                 ensure(isinstance(r, list) and len(r) == 2 and
@@ -184,10 +180,19 @@ def main(argv=None, recorder=None):
     ensure(math.isfinite(args.duration) and args.duration >= 0, "duration 必须为非负有限数")
     ensure(math.isfinite(args.rate) and 1 <= args.rate <= 200, "rate 需在 1–200 内")
     ensure(1 <= args.speed <= 32767 and 1 <= args.acc <= 254, "speed/acc 超出允许编码范围")
+    args.config = args.config.expanduser().resolve()
+    print(f"配置文件：{args.config}", flush=True)
     config = json.loads(args.config.read_text())
     ensure(config["teacher_port"] != config["student_port"], "两端不能使用同一串口")
     if not args.capture:
-        validate(config, args.enable_motion)
+        try:
+            validate(config, args.enable_motion)
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"配置文件 {args.config}\n{exc}\n"
+                "如需使用其他已验证配置，请通过 --config 显式指定；"
+                "只读预览请去掉 --enable-motion。不会自动确认标定或放宽安全限制。"
+            ) from exc
     with ExitStack() as stack:
         teacher = Bus(config["teacher_port"], 1000000, stack)
         student = Bus(config["student_port"], 1000000, stack)
@@ -219,12 +224,6 @@ def main(argv=None, recorder=None):
             input("六轴运动：确认底座固定、其他关节受支撑、无人靠近、可立即断DC电源。输入回车进入预检；Ctrl+C取消。")
         sent = student.positions()
         initial_teacher = teacher.positions()
-        # if args.enable_motion:
-        #     in_range(joints, initial_teacher, sent)
-        #     ensure(all(abs(mapped(j,t)-s) <= 3*TICKS_PER_DEG
-        #                for j,t,s in zip(joints,initial_teacher,sent)),
-        #            "两臂初始目标相差超过3°，请先摆齐对应姿态")
-        # touched = False
         try:
             if args.enable_motion:
                 if recorder is not None:

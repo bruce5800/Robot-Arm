@@ -33,8 +33,12 @@ class TeacherTrajectoryDataset:
             raise ValueError('split必须为train、validation或test')
         self.root = Path(root).resolve()
         self.manifest = json.loads((self.root / 'dataset.json').read_text())
-        if self.manifest.get('schema_version') != 1 or self.manifest.get('kind') != 'derived_teacher_future_trajectory':
+        if self.manifest.get('schema_version') not in (1, 2) or self.manifest.get('kind') != 'derived_teacher_future_trajectory':
             raise ValueError('不支持的数据集格式')
+        if self.manifest['schema_version'] == 2 and (
+                self.manifest.get('observation_sampling') != 'each_source_prepared_once'
+                or self.manifest['config'].get('observation_sampling') != 'each_source_prepared_once'):
+            raise ValueError('V3实际观测锚点声明不一致')
         if self.manifest.get('deployment_ready') is not False:
             raise ValueError('派生数据不得声明部署已验证')
         self.source = (self.root / self.manifest['source_root_relative']).resolve()
@@ -49,6 +53,16 @@ class TeacherTrajectoryDataset:
         allowed = set(splits[split])
         if any(sample['episode_id'] not in allowed for sample in self.samples):
             raise ValueError('样本不属于声明的episode划分')
+        if self.manifest['schema_version'] == 2:
+            previous = {}
+            for sample in self.samples:
+                source_index = sample['source_frame_index']
+                if (type(source_index) is not int or source_index < 0
+                        or sample.get('anchor_index') != source_index
+                        or source_index <= previous.get(sample['episode_id'], -1)
+                        or 'grid_index' in sample):
+                    raise ValueError('实际观测锚点重复、乱序或被误标为固定网格')
+                previous[sample['episode_id']] = source_index
         for episode_id in allowed:
             if Path(episode_id).name != episode_id:
                 raise ValueError('episode路径无效')
@@ -96,10 +110,15 @@ class TeacherTrajectoryDataset:
         if self.normalize:
             reference = (reference - np.asarray(self.stats['state']['mean'], dtype=np.float32)) / np.asarray(self.stats['state']['std'], dtype=np.float32)
             action = (action - np.asarray(self.stats['action']['mean'], dtype=np.float32)) / np.asarray(self.stats['action']['std'], dtype=np.float32)
-        return {'observation.images.workspace': self._image(sample, 'workspace'),
+        item = {'observation.images.workspace': self._image(sample, 'workspace'),
                 'observation.images.wrist': self._image(sample, 'wrist'),
                 'observation.reference_state': reference, 'action': action,
-                'episode_id': sample['episode_id'], 'grid_index': sample['grid_index']}
+                'episode_id': sample['episode_id'],
+                'anchor_index': sample.get('anchor_index', sample.get('grid_index')),
+                'source_frame_index': sample['source_frame_index'], 'anchor_ns': sample['anchor_ns']}
+        if 'grid_index' in sample:
+            item['grid_index'] = sample['grid_index']
+        return item
 
     def denormalize_action(self, action):
         action = np.asarray(action, dtype=np.float32)

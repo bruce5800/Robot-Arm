@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "device": "mps",
+  "seed": 20261211,
+  "threads": 4,
+  "steps": 40,
+  "batch_size": 2,
+  "train_samples": 8,
+  "validation_samples": 8,
+  "learning_rate": 0.00001,
+  "warmup": 8,
+  "inference_repeats": 30,
+  "deployment_ready": false
+}

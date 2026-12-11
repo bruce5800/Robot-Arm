@@ -9,10 +9,17 @@ from pathlib import Path
 
 import numpy as np
 
-from prepare_teacher_dataset import bounds_reasons, reference_rad, require
+from prepare_teacher_dataset import (bounds_reasons, reference_rad, require,
+                                     observation_sampling, SOURCE_SAMPLING, GRID_SAMPLING, validate_config)
 from teacher_dataset import TeacherTrajectoryDataset, checked_file
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def distribution(values):
+    values = np.asarray(values, dtype=np.float64)
+    return dict(zip(('min', 'median', 'p95', 'max'),
+                    map(float, np.percentile(values, [0, 50, 95, 100]))))
 
 
 def check_calibration_provenance(dataset, source_robot):
@@ -50,11 +57,25 @@ def check_calibration_provenance(dataset, source_robot):
 
 def audit(root, decode_all_images=False):
     counts, decoded = {}, set()
+    timing_by_split = {}
     train_states, train_actions = [], []
     maximum_error = 0.0
     for split in ('train', 'validation', 'test'):
         dataset = TeacherTrajectoryDataset(root, split)
         config = dataset.manifest['config']
+        validate_config(config)
+        sampling = observation_sampling(config)
+        require(dataset.manifest.get('observation_sampling') == sampling, 'manifest与配置观测策略不一致')
+        require(sampling in (SOURCE_SAMPLING, GRID_SAMPLING), '未知观测策略')
+        require(dataset.manifest['schema_version'] == (2 if sampling == SOURCE_SAMPLING else 1), '锚点策略与格式版本不符')
+        if sampling == SOURCE_SAMPLING:
+            contract = dataset.manifest['timing_contract']
+            require(contract['clock'] == 'host_monotonic_ns' and contract['anchor'] == 'source_row_prepared_ns'
+                    and contract['future_label_hz'] == config['grid_hz']
+                    and contract['first_target_offset_ns'] == 1_000_000_000 // config['grid_hz']
+                    and contract['timing_metadata_is_model_input'] is False
+                    and contract['hardware_exposure_synchronization_verified'] is False,
+                    'V3时间契约不一致或错误声称同步/模型特征')
         artifacts = dataset.manifest['artifacts']
         # Includes quality reports and robot snapshot, not just the split used here.
         for name, fingerprint in artifacts.items():
@@ -64,6 +85,8 @@ def audit(root, decode_all_images=False):
         offsets = np.arange(1, config['horizon_steps'] + 1, dtype=np.int64) * step
         require(np.allclose(dataset.manifest['future_offsets_s'], offsets / 1e9), '未来偏移配置不一致')
         per_episode = Counter()
+        source_keys = set()
+        ages, image_ages, skews, durations = [], [], [], []
         current_id = None
         for index, sample in enumerate(dataset.samples):
             episode_id = sample['episode_id']
@@ -71,6 +94,7 @@ def audit(root, decode_all_images=False):
                 rows = [json.loads(line) for line in (dataset.source / episode_id / 'frames.jsonl').read_text().splitlines() if line.strip()]
                 times = np.array([r['timing']['teacher_read_end_ns'] for r in rows], dtype=np.int64)
                 prepared = np.array([r['timing']['prepared_ns'] for r in rows], dtype=np.int64)
+                require(np.all(np.diff(times) > 0) and np.all(np.diff(prepared) > 0), '源时间戳必须严格递增')
                 q = np.array([r['observation']['state'] for r in rows], dtype=np.float64)
                 source_robot = json.loads((dataset.source / episode_id / 'robot_config.json').read_text())
                 check_calibration_provenance(dataset, source_robot)
@@ -80,11 +104,29 @@ def audit(root, decode_all_images=False):
                 current_id = episode_id
             anchor = sample['anchor_ns']
             observed = sample['source_frame_index']
-            require(anchor == int(prepared[0]) + sample['grid_index'] * step, '锚点不是声明的固定网格')
+            require(type(observed) is int and 0 <= observed < len(rows), '源观测索引无效')
+            if sampling == SOURCE_SAMPLING:
+                require(sample['anchor_index'] == observed and anchor == int(prepared[observed]), '锚点不是源观测就绪时刻')
+                require((episode_id, observed) not in source_keys, '源观测被重复用作不同锚点')
+                timing = sample['timing']
+                start = rows[observed]['timing']['teacher_read_start_ns']
+                require(timing['source_prepared_ns'] == anchor and timing['state_read_start_ns'] == start
+                        and start <= times[observed]
+                        and abs(timing['state_age_ms'] - (anchor - times[observed]) / 1e6) < 1e-10
+                        and abs(timing['state_read_duration_ms'] - (times[observed] - start) / 1e6) < 1e-10,
+                        '状态帧龄或串口读取时段元数据不符')
+                interval = ((int(prepared[observed]) - int(prepared[observed - 1])) / 1e6 if observed else None)
+                require(timing['previous_source_interval_ms'] == interval, '上一源帧间隔不符，禁止用上一保留窗口冒充源帧')
+            else:
+                require(anchor == int(prepared[0]) + sample['grid_index'] * step, '锚点不是声明的固定网格')
+            source_keys.add((episode_id, observed))
+            require(abs(sample['time_s'] - (anchor - int(prepared[0])) / 1e9) < 1e-10, '相对时刻不符')
             require(prepared[observed] <= anchor and (observed == len(rows) - 1 or prepared[observed + 1] > anchor), '观测使用未来数据或不是最近可用帧')
             require(sample['state_read_end_ns'] == times[observed], '状态时间戳与源记录不同')
             require(0 <= anchor - times[observed] <= config['max_observation_age_ms'] * 1e6, '状态过期')
             targets = anchor + offsets
+            if sampling == SOURCE_SAMPLING:
+                require(sample['target_times_ns'] == targets.tolist(), '显式未来目标时间不符或被额外偏移一帧')
             require(targets[-1] <= times[-1], '未来标签跨出episode')
             hi = np.searchsorted(times, targets, side='left')
             lo = np.maximum(hi - 1, 0)
@@ -104,15 +146,23 @@ def audit(root, decode_all_images=False):
                 transform = config['camera_channels'][channel]
                 require(image['source_name'] == transform['source_name'] and image['rotation_clockwise_deg'] == transform['rotation_clockwise_deg'], '通道或旋转不一致')
                 source_image = rows[observed]['observation']['images'][image['source_name']]
-                require(image['path'] == source_image['path'] and image['arrival_ns'] == source_image['arrival_ns'], '图像引用与源记录不符')
+                require(image['path'] == source_image['path'] and image['arrival_ns'] == source_image['arrival_ns']
+                        and image['camera_sequence'] == source_image['camera_sequence'], '图像引用与源记录不符')
                 age = anchor - image['arrival_ns']
                 require(0 <= age <= config['max_image_age_ms'] * 1e6 and abs(age / 1e6 - image['age_ms']) < 1e-8, '图像来自未来或帧龄不符')
                 arrivals.append(image['arrival_ns'])
+                image_ages.append(age / 1e6)
                 key = (episode_id, channel, image['path'])
                 if decode_all_images and key not in decoded:
                     dataset._image(sample, channel)
                     decoded.add(key)
             require(max(arrivals) - min(arrivals) <= config['max_camera_skew_ms'] * 1e6, '双路时间差超限')
+            skew = (max(arrivals) - min(arrivals)) / 1e6
+            if sampling == SOURCE_SAMPLING:
+                require(sample['timing']['camera_arrival_skew_ms'] == skew, '相机到达时间差元数据不符')
+            ages.append((anchor - int(times[observed])) / 1e6)
+            skews.append(skew)
+            durations.append((int(times[observed]) - rows[observed]['timing']['teacher_read_start_ns']) / 1e6)
             if split == 'train':
                 train_states.append(state)
                 train_actions.append(action)
@@ -125,6 +175,10 @@ def audit(root, decode_all_images=False):
             require(image.shape == (3, *config['image_size_hw']) and image.dtype == np.float32, '加载器图像格式异常')
             require(float(image.min()) >= 0 and float(image.max()) <= 1, '图像像素范围异常')
         counts[split] = {'episodes': len(per_episode), 'windows': len(dataset)}
+        timing_by_split[split] = {
+            'observation_sampling': sampling, 'extra_anchors_reusing_same_source_row': len(dataset) - len(source_keys),
+            'state_age_ms': distribution(ages), 'image_age_ms': distribution(image_ages),
+            'camera_arrival_skew_ms': distribution(skews), 'state_read_duration_ms': distribution(durations)}
         if split == 'train':
             normalization = dataset.stats
     require(normalization['computed_from'] == 'train_only_retained_windows', '归一化来源声明异常')
@@ -136,6 +190,7 @@ def audit(root, decode_all_images=False):
         std = np.maximum(values.std(axis=0), config['minimum_normalization_std_rad'])
         require(np.allclose(stats['std'], std, atol=1e-10, rtol=0), '标准差并非仅来自训练集')
     return {'passed': True, 'splits': counts, 'all_window_labels_checked': True,
+            'timing_by_split': timing_by_split,
             'maximum_label_error_rad': maximum_error, 'decoded_export_image_references': len(decoded),
             'training_performed': False, 'hardware_accessed': False,
             'note': '离线结构与标签核验，不证明真实抓取成功或安全部署'}
@@ -143,7 +198,7 @@ def audit(root, decode_all_images=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('dataset', nargs='?', type=Path, default=ROOT / 'datasets/teacher_bc_v1')
+    parser.add_argument('dataset', nargs='?', type=Path, default=ROOT / 'datasets/teacher_bc_v3')
     parser.add_argument('--decode-all-images', action='store_true')
     args = parser.parse_args()
     try:

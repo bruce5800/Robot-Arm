@@ -1,5 +1,7 @@
 # Local Python and editor state
 .venv/
+.venv-act/
+.cache-act/
 __pycache__/
 *.py[cod]
 .pytest_cache/

@@ -144,7 +144,10 @@ def run(config, dataset_path, output):
             samples = [train[i] for i in indices]
             batch = {key: np.stack([sample[key] for sample in samples]) for key in
                      ('observation.images.workspace', 'observation.images.wrist', 'observation.reference_state', 'action')}
-            write_json(output / 'overfit_selection.json', [{'index': i, 'episode_id': sample['episode_id'], 'grid_index': sample['grid_index']} for i, sample in zip(indices, samples)])
+            write_json(output / 'overfit_selection.json', [
+                {'index': i, 'episode_id': sample['episode_id'],
+                 'anchor_index': sample.get('anchor_index', sample.get('grid_index'))}
+                for i, sample in zip(indices, samples)])
             images_a, images_b, state, target = batch_to_device(batch, device)
             with torch.no_grad():
                 initial = float(loss_fn(model(images_a, images_b, state), target).item())

@@ -34,6 +34,29 @@ class ConfigurationTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             follow.validate(self.config(), True)
 
+    def test_motion_reports_all_unverified_axes_and_continuous_blocker(self):
+        c = self.config()
+        c['joints'][4]['rotation_mode'] = 'continuous_modulo'
+        with self.assertRaises(RuntimeError) as caught:
+            follow.validate(c, True)
+        self.assertIn('ID 1, 2, 3, 4, 5, 6 未确认方向/安全行程', str(caught.exception))
+        self.assertIn('ID 5 为整圈轴', str(caught.exception))
+
+    def test_default_config_is_project_relative_and_failure_never_opens_bus(self):
+        from unittest.mock import patch
+        config = self.config()
+        config.update(teacher_port='teacher', student_port='student')
+        with patch.object(follow.Path, 'read_text', autospec=True,
+                          return_value=json.dumps(config)) as read, \
+             patch.object(follow, 'Bus') as bus, patch('builtins.print'):
+            with self.assertRaises(RuntimeError) as caught:
+                follow.main(['--enable-motion'])
+        expected = (ROOT / 'configs' / 'robot.local.json').resolve()
+        self.assertEqual(read.call_args.args[0], expected)
+        self.assertIn(str(expected), str(caught.exception))
+        self.assertIn('--config', str(caught.exception))
+        bus.assert_not_called()
+
     def test_motion_requires_all_verified(self):
         c = self.config()
         for j in c['joints']:
@@ -68,6 +91,35 @@ class ConfigurationTests(unittest.TestCase):
 
 
 class RealtimeBusTests(unittest.TestCase):
+    def run_mocked_main(self, motion, initial_teacher):
+        from unittest.mock import Mock, patch
+        config = ConfigurationTests().config()
+        config.update(teacher_port='teacher', student_port='student')
+        for j in config['joints']:
+            j['verified'] = motion
+            j['teacher_range'] = j['student_range'] = [1800, 2300]
+        teacher, student = Mock(), Mock()
+        teacher.positions.return_value = [initial_teacher]*6
+        student.positions.return_value = [2048]*6
+        argv = ['--duration', '.001'] + (['--enable-motion'] if motion else [])
+        with patch.object(follow, 'Bus', side_effect=[teacher, student]), \
+             patch.object(follow.Path, 'read_text', return_value=json.dumps(config)), \
+             patch('builtins.input', return_value=''), patch('builtins.print'):
+            if motion:
+                with self.assertRaisesRegex(RuntimeError, '相差超过3°'):
+                    follow.main(argv)
+            else:
+                follow.main(argv)
+        student.command.assert_not_called()
+        student.command_all.assert_not_called()
+        student.torque.assert_not_called()
+
+    def test_preview_exits_without_unbound_touched_or_motion_commands(self):
+        self.run_mocked_main(False, 2048)
+
+    def test_initial_alignment_failure_prevents_all_motion_commands(self):
+        self.run_mocked_main(True, 2200)
+
     def test_six_axis_single_broadcast_packet(self):
         class Port:
             is_using = False

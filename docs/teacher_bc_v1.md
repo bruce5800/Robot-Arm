@@ -6,7 +6,7 @@
 
 入口 `scripts/training/prepare_teacher_dataset.py` 将成功的schema2教师只读演示转成离线派生监督数据；`teacher_dataset.py` 提供可直接供map-style训练加载器使用的NumPy读取器。**这不是已发送学生动作的数据集，不是已训练模型，也不代表学生端已完成部署验收。**
 
-V1生成时只准备和检查数据；后续已安装PyTorch并完成小样本检查，但没有执行全量正式训练或实机动作。原始episode和V1目录保持不变；后续学生范围的明确应用与V2来源记录另见训练说明。
+V1生成时只准备和检查数据；后续已安装PyTorch、完成小样本检查及一次30轮正式训练，但未执行实机动作或留测评估。原始episode和V1目录保持不变；后续学生范围的明确应用与V2来源记录另见训练说明。
 
 ### 本次导出验收（2026-12-11）
 
@@ -23,9 +23,12 @@ V1生成时只准备和检查数据；后续已安装PyTorch并完成小样本�
 
 ## 生成
 
+当前转换入口已默认采用V3实际观测锚点，需显式提供父划分与标定证据，见[V3时间配对说明](teacher_bc_v3_timing.md)。下列显式V1参数仅用于复现本页历史规则，输出已存在时会拒绝覆盖。
+
 ```bash
 cd "/Users/lizhuolun/Desktop/机械臂"
-.venv/bin/python scripts/training/prepare_teacher_dataset.py
+.venv/bin/python scripts/training/prepare_teacher_dataset.py \
+  --config configs/teacher_bc_v1.json --output datasets/teacher_bc_v1
 ```
 
 默认源目录 `data/demonstrations/`，输出 `datasets/teacher_bc_v1/`，配置 `configs/teacher_bc_v1.json`。若输出已存在，程序拒绝覆盖；补采或修改转换规则时须指定新版本目录，例如 `--output datasets/teacher_bc_v2`。

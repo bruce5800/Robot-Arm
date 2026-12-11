@@ -65,6 +65,7 @@ def timing_diagnostics(samples):
         for a, b in zip(rows, rows[1:]):
             # Identical source state + both source images, but shifted grid anchors.
             differences.append(np.abs(np.asarray(a['future_reference_rad'][0])-np.asarray(b['future_reference_rad'][0]))*180/np.pi)
+    actual_source_anchors = all('anchor_index' in r for r in samples)
     return {'state_age_ms': {'min':float(ages.min()),'median':float(np.median(ages)),
                              'p95':float(np.percentile(ages,95)),'max':float(ages.max())},
             'repeated_source_frame_groups':duplicated_groups,
@@ -72,7 +73,9 @@ def timing_diagnostics(samples):
             'repeated_first_target_pair_mean_difference_deg':float(np.mean(differences)) if differences else 0,
             'repeated_first_target_pair_max_joint_difference_deg':float(np.max(differences)) if differences else 0,
             'input_state_age_is_a_model_feature':False,
-            'note':'20Hz anchors vs ~18.6Hz source can repeat identical inputs with different future labels; diagnostic, not proof of main error cause'}
+            'note': ('Actual source-prepared anchors, not a fixed-rate input grid; camera arrivals are not exposure times'
+                     if actual_source_anchors else
+                     '20Hz anchors vs ~18.6Hz source can repeat identical inputs with different future labels; diagnostic, not proof of main error cause')}
 
 
 @torch.no_grad()
@@ -195,7 +198,7 @@ def analyze(run_path, output, device_name='auto', train_sample_count=2048):
     ablations = {name: summarize(v, y, q) for name, v in variants.items()}
     worst_indices = np.argsort(errors.mean(axis=(1,2)))[-5:][::-1]
     worst = [{'episode_id': episode_ids[i], 'dataset_index': int(i),
-              'grid_index': validation.samples[i]['grid_index'],
+              'anchor_index': validation.samples[i].get('anchor_index', validation.samples[i].get('grid_index')),
               'source_frame_index': validation.samples[i]['source_frame_index'],
               'time_s': validation.samples[i]['time_s'],
               'window_mae_deg': float(errors[i].mean()), 'per_joint_mae_deg': errors[i].mean(axis=0).tolist()}

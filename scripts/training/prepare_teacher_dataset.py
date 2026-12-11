@@ -23,6 +23,13 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 TAU_PER_TICK = 2 * math.pi / 4096
 SPLITS = ('train', 'validation', 'test')
+GRID_SAMPLING = 'latest_source_prepared_at_or_before_grid_anchor'
+SOURCE_SAMPLING = 'each_source_prepared_once'
+
+
+def observation_sampling(config):
+    # Missing only in archived V1/V2 configs; retain reproducible historical audits.
+    return config.get('observation_sampling', GRID_SAMPLING)
 
 
 def require(condition, message):
@@ -55,6 +62,7 @@ def validate_config(config):
     rate, horizon = config.get('grid_hz'), config.get('horizon_steps')
     require(type(rate) is int and 1 <= rate <= 50 and 1_000_000_000 % rate == 0, 'grid_hz需为可整除1e9的1–50整数')
     require(type(horizon) is int and 1 <= horizon <= 100, 'horizon_steps需为1–100整数')
+    require(observation_sampling(config) in (GRID_SAMPLING, SOURCE_SAMPLING), '未知观测锚点策略')
     for key in ('max_source_gap_ms', 'max_observation_age_ms', 'max_image_age_ms', 'max_camera_skew_ms', 'minimum_normalization_std_rad'):
         value = config.get(key)
         require(type(value) in (int, float) and math.isfinite(value) and value > 0, f'{key}必须为有限正数')
@@ -219,10 +227,12 @@ def verify_images(path, rows, meta):
 
 
 def make_windows(episode_id, rows, robot, config, image_files):
-    """20Hz anchors, causal inputs, positive-offset future pose interpolation.
+    """Causal inputs, explicit anchor policy, positive-offset future poses.
 
     A window spanning ANY bad source position/gap is rejected in its entirety.
     No interpolation over removed segments, terminal padding or episode crossing.
+    Source-prepared mode emits each source row at most once, not a fake 20Hz input.
+    grid_hz controls the FUTURE label spacing; it is not the observed source rate.
     """
     require(bool(rows), '空episode')
     q = np.asarray([r['observation']['state'] for r in rows], dtype=np.float64)
@@ -231,9 +241,13 @@ def make_windows(episode_id, rows, robot, config, image_files):
         require(np.all(np.abs(np.diff(q[:, 4])) < 2048),
                 'ID5源轨迹跨零；本版仅接收无跨零分支数据，禁止普通线性插值跨接缝')
     state_times = np.array([r['timing']['teacher_read_end_ns'] for r in rows], dtype=np.int64)
+    read_starts = np.array([r['timing']['teacher_read_start_ns'] for r in rows], dtype=np.int64)
     prepared = np.array([r['timing']['prepared_ns'] for r in rows], dtype=np.int64)
     require(np.all(np.diff(state_times) > 0) and np.all(np.diff(prepared) > 0), '时间戳必须严格递增')
     require(np.all(state_times <= prepared), '状态不应来自未来')
+    require(np.all(read_starts <= state_times), '教师读取起止时间顺序异常')
+    sampling = observation_sampling(config)
+    require(sampling in (GRID_SAMPLING, SOURCE_SAMPLING), '未知观测锚点策略')
     row_reasons = [bounds_reasons(position, robot) for position in q]
     bad_prefix = np.concatenate(([0], np.cumsum([bool(x) for x in row_reasons])))
     gaps = np.diff(state_times) > config['max_source_gap_ms'] * 1e6
@@ -244,8 +258,14 @@ def make_windows(episode_id, rows, robot, config, image_files):
     rejected = Counter()
     reasons_count = Counter(reason for reasons in row_reasons for reason in reasons)
     # End at last measured pose; no repeating the final pose to fabricate future actions.
-    for grid_index, anchor in enumerate(range(int(prepared[0]), int(state_times[-1] - offsets[-1]) + 1, step_ns)):
-        observed = int(np.searchsorted(prepared, anchor, side='right') - 1)
+    last_anchor = int(state_times[-1] - offsets[-1])
+    if sampling == SOURCE_SAMPLING:
+        anchors = ((i, int(t)) for i, t in enumerate(prepared) if t <= last_anchor)
+    else:
+        anchors = enumerate(range(int(prepared[0]), last_anchor + 1, step_ns))
+    for anchor_index, anchor in anchors:
+        observed = (anchor_index if sampling == SOURCE_SAMPLING else
+                    int(np.searchsorted(prepared, anchor, side='right') - 1))
         targets = anchor + offsets
         right = np.searchsorted(state_times, targets, side='left')
         left = np.maximum(0, right - 1)
@@ -286,12 +306,24 @@ def make_windows(episode_id, rows, robot, config, image_files):
         weight = np.divide(targets - state_times[left], denominator,
                            out=np.zeros(len(targets), dtype=float), where=denominator != 0)
         future = q[left] + weight[:, None] * (q[right] - q[left])
-        kept.append({'episode_id': episode_id, 'grid_index': grid_index,
+        window = {'episode_id': episode_id,
                      'anchor_ns': anchor, 'time_s': (anchor - int(prepared[0])) / 1e9,
                      'source_frame_index': observed, 'state_read_end_ns': int(state_times[observed]),
                      'observation': {'reference_state_rad': reference_rad(q[observed], robot).tolist(), 'images': images},
                      'future_reference_rad': reference_rad(future, robot).tolist(),
-                     'target_bracket_indices': np.stack((left, right), axis=1).tolist()})
+                     'target_bracket_indices': np.stack((left, right), axis=1).tolist()}
+        if sampling == SOURCE_SAMPLING:
+            window.update(anchor_index=anchor_index, target_times_ns=targets.tolist(),
+                          timing={'source_prepared_ns': int(prepared[observed]),
+                                  'state_read_start_ns': int(read_starts[observed]),
+                                  'state_age_ms': (anchor - int(state_times[observed])) / 1e6,
+                                  'state_read_duration_ms': int(state_times[observed] - read_starts[observed]) / 1e6,
+                                  'previous_source_interval_ms': (int(prepared[observed] - prepared[observed - 1]) / 1e6
+                                                                  if observed else None),
+                                  'camera_arrival_skew_ms': (max(arrivals) - min(arrivals)) / 1e6})
+        else:
+            window['grid_index'] = anchor_index
+        kept.append(window)
     return kept, {'candidate_windows': len(kept) + sum(rejected.values()), 'kept_windows': len(kept),
                   'rejected_windows': dict(rejected), 'invalid_position_samples': int(bad_prefix[-1]),
                   'invalid_position_reasons': dict(reasons_count),
@@ -381,6 +413,11 @@ def build_dataset(source_root, output, config, *, student_config=None, calibrati
                 reference_robot = robot
             require(robot == reference_robot, f'{episode_id}:机器人快照不一致，需分开转换')
             effective_robot = effective_robot_for_source(robot, override)
+            if parent is not None and observation_sampling(config) == SOURCE_SAMPLING:
+                snapshot = contained_file(Path(split_source), 'robot_snapshot.json')
+                require(digest(snapshot) == parent['artifacts']['robot_snapshot.json']
+                        and json.loads(snapshot.read_text()) == effective_robot,
+                        '时间配对修正必须保留父数据集的有效标定与ID5策略')
             for transform in config['camera_channels'].values():
                 camera = meta['camera'][transform['source_name']]
                 require(camera.get('device_unique_id') == transform['expected_device_unique_id'], f'{episode_id}:相机身份改变，拒绝猜测')
@@ -419,18 +456,32 @@ def build_dataset(source_root, output, config, *, student_config=None, calibrati
         json_write(staging / 'robot_snapshot.json', effective_robot)
         if override is not None:
             json_write(staging / 'source_robot_snapshot.json', reference_robot)
-        manifest = {'schema_version': 1, 'kind': 'derived_teacher_future_trajectory',
+        sampling = observation_sampling(config)
+        manifest = {'schema_version': 2 if sampling == SOURCE_SAMPLING else 1, 'kind': 'derived_teacher_future_trajectory',
                     'training_semantics': 'predict_future_teacher_pose_in_student_zero_relative_radians',
                     'observation_state_role': 'mapped_teacher_reference_NOT_student_feedback',
                     'action_delivery': 'derived_supervision_NOT_sent_commands', 'deployment_ready': False,
                     'source_root_relative': os.path.relpath(source_root, output),
                     'config': config, 'joint_order': list(range(1, 7)), 'joint_unit': 'radian',
                     'future_offsets_s': [(i + 1) / config['grid_hz'] for i in range(config['horizon_steps'])],
-                    'observation_sampling': 'latest_source_prepared_at_or_before_grid_anchor',
+                    'observation_sampling': sampling,
                     'target_sampling': 'linear_interpolation_of_measured_teacher_pose_at_strictly_positive_future_offsets',
                     'source_fingerprints': source_fingerprints,
                     'artifacts': {str(path.relative_to(staging)): digest(path) for path in sorted(staging.rglob('*')) if path.is_file()},
                     'exporter_sha256': digest(Path(__file__)), 'report_summary': report['splits']}
+        if sampling == SOURCE_SAMPLING:
+            manifest['timing_contract'] = {
+                'clock': 'host_monotonic_ns', 'anchor': 'source_row_prepared_ns',
+                'input_sampling': 'irregular_actual_source_rows_no_grid_hold_or_input_interpolation',
+                'future_label_hz': config['grid_hz'], 'first_target_offset_ns': 1_000_000_000 // config['grid_hz'],
+                'state_timestamp_proxy': 'teacher_read_end_ns_not_per_joint_acquisition_time',
+                'image_timestamp_proxy': 'host_arrival_ns_NOT_exposure_time',
+                'timing_metadata_is_model_input': False,
+                'hardware_exposure_synchronization_verified': False}
+            provenance = staging / 'provenance/exporter_source.py'
+            provenance.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(Path(__file__), provenance)
+            manifest['artifacts'][str(provenance.relative_to(staging))] = digest(provenance)
         if override is not None:
             manifest['student_limits_override'] = override['provenance']
             manifest['id5_handling'] = 'source_no_wrap_branch_only; independent_winding_policy_preserved; deployment_not_verified'
@@ -452,14 +503,18 @@ def build_dataset(source_root, output, config, *, student_config=None, calibrati
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, default=ROOT / 'data/demonstrations')
-    parser.add_argument('--output', type=Path, default=ROOT / 'datasets/teacher_bc_v1')
-    parser.add_argument('--config', type=Path, default=ROOT / 'configs/teacher_bc_v1.json')
+    parser.add_argument('--output', type=Path, default=ROOT / 'datasets/teacher_bc_v3')
+    parser.add_argument('--config', type=Path, default=ROOT / 'configs/teacher_bc_v3.json')
     parser.add_argument('--student-config', type=Path, help='已明确应用新范围的本机机器人配置')
     parser.add_argument('--calibration-bundle', type=Path, help='含已应用备份的学生标定报告目录')
     parser.add_argument('--split-source', type=Path, help='冻结沿用既有数据集整episode划分，不重排留测集')
     args = parser.parse_args()
     try:
-        result = build_dataset(args.source, args.output, json.loads(args.config.read_text()),
+        config = json.loads(args.config.read_text())
+        if observation_sampling(config) == SOURCE_SAMPLING:
+            require(all((args.split_source, args.student_config, args.calibration_bundle)),
+                    '实际观测配对需显式指定--split-source、--student-config与--calibration-bundle，保留已确认范围和划分')
+        result = build_dataset(args.source, args.output, config,
                                student_config=args.student_config, calibration_bundle=args.calibration_bundle,
                                split_source=args.split_source)
     except (ValueError, OSError, KeyError, TypeError) as exc:

@@ -40,6 +40,9 @@ class TeacherDatasetTests(unittest.TestCase):
                            'direction': 1, 'scale': 1.0, 'teacher_range': [1000, 4000],
                            'student_range': [1000, 4000]} for i in range(1, 7)]}
 
+    def source_config(self):
+        return dict(self.config(), observation_sampling=p.SOURCE_SAMPLING)
+
     def rows(self, offset=0, frames=25):
         rows = []
         for i in range(frames):
@@ -90,7 +93,8 @@ class TeacherDatasetTests(unittest.TestCase):
     def test_config_rejects_unsafe_or_ambiguous_settings(self):
         p.validate_config(self.config())
         for key, value in (('horizon_steps', 0), ('grid_hz', 0), ('boundary_policy', 'clip'),
-                           ('deployment_verified', True), ('max_image_age_ms', float('nan'))):
+                           ('deployment_verified', True), ('max_image_age_ms', float('nan')),
+                           ('observation_sampling', 'round_or_interpolate_inputs')):
             config = self.config()
             config[key] = value
             with self.subTest(key=key), self.assertRaises(ValueError):
@@ -311,6 +315,12 @@ class TeacherDatasetTests(unittest.TestCase):
             with patch.object(sys, 'path', [str(ROOT/'scripts/training')]+sys.path):
                 checker = module('v2_independent_check', 'check_teacher_dataset.py')
             self.assertTrue(checker.audit(root/'v2')['passed'])
+            with redirect_stdout(io.StringIO()):
+                actual_manifest = p.build_dataset(source, root/'v3', self.source_config(), student_config=config_path,
+                                                   calibration_bundle=bundle, split_source=root/'v2')
+            self.assertEqual(actual_manifest['schema_version'], 2)
+            self.assertEqual((root/'v2/robot_snapshot.json').read_bytes(), (root/'v3/robot_snapshot.json').read_bytes())
+            self.assertTrue(checker.audit(root/'v3')['passed'])
             changed = json.loads(json.dumps(robot))
             changed['joints'][0]['teacher_zero'] += 1
             with self.assertRaises(ValueError):
@@ -333,6 +343,125 @@ class TeacherDatasetTests(unittest.TestCase):
         rows[1]['observation']['state'][4] = 5
         with self.assertRaisesRegex(ValueError, 'ID5源轨迹跨零'):
             p.make_windows('wrap.episode', rows, robot, self.config(), self.images())
+
+    def test_actual_ready_anchors_remove_grid_reuse_without_faking_input_samples(self):
+        rows = self.rows()
+        # Model the actual ~18Hz source, not exactly the target label frequency.
+        for i, row in enumerate(rows):
+            delay = i * 5_000_000
+            for key in ('teacher_read_start_ns', 'teacher_read_end_ns', 'prepared_ns'):
+                row['timing'][key] += delay
+            for image in row['observation']['images'].values():
+                image['arrival_ns'] += delay
+        old, _ = p.make_windows('test.episode', rows, self.robot(), self.config(), self.images())
+        new, report = p.make_windows('test.episode', rows, self.robot(), self.source_config(), self.images())
+        self.assertGreater(len(old), len({w['source_frame_index'] for w in old}))
+        self.assertEqual(len(new), len({w['source_frame_index'] for w in new}))
+        self.assertEqual(len(new), report['candidate_windows'])
+        for w in new:
+            i = w['source_frame_index']
+            self.assertEqual(w['anchor_index'], i)
+            self.assertNotIn('grid_index', w)
+            self.assertEqual(w['anchor_ns'], rows[i]['timing']['prepared_ns'])
+            self.assertEqual(w['target_times_ns'], [w['anchor_ns'] + 50_000_000, w['anchor_ns'] + 100_000_000])
+            np.testing.assert_allclose(w['observation']['reference_state_rad'], i * p.TAU_PER_TICK)
+            # Real 55ms spacing, +1ms preparation: future ticks are fractional.
+            np.testing.assert_allclose(w['future_reference_rad'][0], (i + 51 / 55) * p.TAU_PER_TICK)
+            self.assertEqual(w['timing']['state_age_ms'], 1.0)
+            self.assertEqual(w['timing']['previous_source_interval_ms'], 55.0 if i else None)
+        self.assertLessEqual(new[-1]['target_times_ns'][-1], rows[-1]['timing']['teacher_read_end_ns'])
+
+    def test_ready_anchor_does_not_backdate_images_to_state_read_end(self):
+        rows = self.rows()
+        for image in rows[0]['observation']['images'].values():
+            image['arrival_ns'] = rows[0]['timing']['teacher_read_end_ns'] + 500_000
+        windows, _ = p.make_windows('test.episode', rows, self.robot(), self.source_config(), self.images())
+        self.assertEqual(windows[0]['source_frame_index'], 0)
+        for image in windows[0]['observation']['images'].values():
+            self.assertEqual(image['age_ms'], .5)
+        np.testing.assert_allclose(windows[0]['future_reference_rad'][0], 1.02 * p.TAU_PER_TICK)
+
+    def test_actual_anchor_keeps_rejection_rules_and_source_interval_after_skipped_rows(self):
+        rows = self.rows()
+        rows[4]['observation']['state'] = [4095] * 6
+        rows[8]['observation']['images']['wrist']['arrival_ns'] += 100_000_000
+        for row in rows[15:]:
+            for key in ('teacher_read_start_ns', 'teacher_read_end_ns', 'prepared_ns'):
+                row['timing'][key] += 200_000_000
+            for image in row['observation']['images'].values():
+                image['arrival_ns'] += 200_000_000
+        windows, report = p.make_windows('test.episode', rows, self.robot(), self.source_config(), self.images())
+        self.assertGreater(report['rejected_windows']['position_boundary'], 0)
+        self.assertGreater(report['rejected_windows']['source_time_gap'], 0)
+        self.assertEqual(report['rejected_windows']['stale_or_future_image'], 1)
+        self.assertNotIn(8, [w['source_frame_index'] for w in windows])
+        self.assertTrue(all(not (w['source_frame_index'] <= 4 <= w['target_bracket_indices'][-1][1]) for w in windows))
+        self.assertTrue(all(not (w['source_frame_index'] < 15 <= w['target_bracket_indices'][-1][1]) for w in windows))
+        w = next(w for w in windows if w['source_frame_index'] == 9)
+        self.assertEqual(w['timing']['previous_source_interval_ms'], 50.0)  # not 100ms since last retained
+        self.assertEqual(rows[4]['observation']['state'], [4095] * 6)
+
+    def test_actual_anchor_rejects_stale_state_and_invalid_read_interval(self):
+        rows = self.rows()
+        for row in rows:
+            row['timing']['prepared_ns'] += 110_000_000
+        windows, report = p.make_windows('test.episode', rows, self.robot(), self.source_config(), self.images())
+        self.assertFalse(windows)
+        self.assertEqual(report['rejected_windows']['stale_observation'], report['candidate_windows'])
+        rows = self.rows()
+        rows[0]['timing']['teacher_read_start_ns'] = rows[0]['timing']['teacher_read_end_ns'] + 1
+        with self.assertRaisesRegex(ValueError, '起止时间'):
+            p.make_windows('test.episode', rows, self.robot(), self.source_config(), self.images())
+
+    def test_actual_anchor_export_frozen_split_and_independent_timing_tamper_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'raw'
+            source.mkdir()
+            for i in range(10):
+                self.fixture(source, i, offset=0 if i < 8 else 500)
+            parent, output = root / 'parent', root / 'actual'
+            self.build(source, parent)
+            before = {str(f): p.digest(f) for base in (source, parent) for f in base.rglob('*') if f.is_file()}
+            with redirect_stdout(io.StringIO()):
+                manifest = p.build_dataset(source, output, self.source_config(), split_source=parent)
+            self.assertEqual(before, {str(f): p.digest(f) for base in (source, parent) for f in base.rglob('*') if f.is_file()})
+            self.assertEqual(manifest['schema_version'], 2)
+            self.assertFalse(manifest['timing_contract']['timing_metadata_is_model_input'])
+            self.assertFalse(manifest['timing_contract']['hardware_exposure_synchronization_verified'])
+            self.assertEqual(manifest['exporter_sha256'], p.digest(output / 'provenance/exporter_source.py'))
+            self.assertEqual((parent / 'split_episodes.json').read_bytes(), (output / 'split_episodes.json').read_bytes())
+            loader = d.TeacherTrajectoryDataset(output)
+            item = loader[0]
+            self.assertEqual(item['anchor_index'], 0)
+            self.assertNotIn('grid_index', item)
+            self.assertEqual(item['action'].shape, (2, 6))
+            self.assertLess(loader.stats['state']['mean'][0], .1)
+            with patch.object(sys, 'path', [str(ROOT / 'scripts/training')] + sys.path):
+                checker = module('actual_anchor_check', 'check_teacher_dataset.py')
+            result = checker.audit(output, decode_all_images=True)
+            self.assertTrue(result['passed'])
+            for split in p.SPLITS:
+                self.assertEqual(result['timing_by_split'][split]['extra_anchors_reusing_same_source_row'], 0)
+            index = output / 'train.jsonl'
+            original = index.read_bytes()
+            # Rehash deliberately corrupted timing fields: checksums alone must not pass.
+            for field in ('anchor_ns', 'target_times_ns', 'state_age_ms', 'previous_source_interval_ms',
+                          'state_read_start_ns', 'camera_arrival_skew_ms', 'duplicate'):
+                samples = [json.loads(line) for line in original.splitlines()]
+                if field == 'anchor_ns':
+                    samples[0][field] += 1
+                elif field == 'target_times_ns':
+                    samples[0][field][0] += 50_000_000
+                elif field == 'duplicate':
+                    samples.insert(1, samples[0])
+                else:
+                    samples[1]['timing'][field] = 123456
+                index.write_text(''.join(json.dumps(w) + '\n' for w in samples))
+                manifest['artifacts']['train.jsonl'] = p.digest(index)
+                p.json_write(output / 'dataset.json', manifest)
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    checker.audit(output)
 
 
 if __name__ == '__main__':

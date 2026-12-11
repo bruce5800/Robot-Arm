@@ -4,14 +4,16 @@ STS3215 / SMS&STS 系列舵机 中位标定 + P参数调节工具 (GUI 版)
 ============================================================
 功能：
   1. 中位标定 — 将所有已标号舵机当前物理位置记录为中位值
-  2. P参数调节 — 向所有已标号舵机写入用户指定的位置环 P 参数
+  2. P参数调节 — 单独向选中舵机写入 P 参数，也可全部统一写入
 
 使用方法：
   1. 机械臂所有舵机已通过 calibrate_id.py 完成 ID 标定
   2. 所有舵机通过 URT-1 串联接入电脑
   3. 选择串口 → 打开串口 → 扫描舵机
   4. 需要中位标定时，将机械臂摆到中位姿态，点击"中位标定"
-  5. 需要调节 P 参数时，输入目标值，点击"写入 P 参数"
+  5. 在列表中选中一个舵机，输入目标值，点击"写入选中舵机"
+     需要统一调节时，点击"全部统一写入"
+     扫描时读取每个舵机的当前 P 值；写入后显示新值并标记为未读回
 """
 
 import tkinter as tk
@@ -197,6 +199,22 @@ def ping_servo(ser, servo_id):
     return False, 0
 
 
+def read_p_gain(ser, servo_id):
+    """读取位置环 P 寄存器；通信、设备状态或响应格式异常时返回 None。"""
+    txpacket = [0] * 8
+    txpacket[PKT_ID] = servo_id
+    txpacket[PKT_LENGTH] = 4
+    txpacket[PKT_INSTRUCTION] = INST_READ
+    txpacket[PKT_PARAMETER0] = POS_P_GAIN
+    txpacket[PKT_PARAMETER0 + 1] = 1
+    rxpacket, result = tx_rx_packet(ser, txpacket)
+    if (result != 0 or rxpacket is None or len(rxpacket) != 7
+            or rxpacket[PKT_ID] != servo_id or rxpacket[PKT_LENGTH] != 3
+            or rxpacket[PKT_ERROR] != 0):
+        return None
+    return rxpacket[PKT_PARAMETER0]
+
+
 def write_1byte(ser, servo_id, address, value):
     txpacket = [0] * 8
     txpacket[PKT_ID] = servo_id
@@ -236,14 +254,16 @@ class MidCalibrateApp:
     def __init__(self, root):
         self.root = root
         self.root.title("舵机中位标定 + P参数调节工具")
-        self.root.geometry("520x620")
+        self.root.geometry("700x740")
         self.root.resizable(False, False)
 
         self.ser = None
         self.running = False
         self.servo_list = []  # [(id, model_name), ...]
         self.mid_value = tk.IntVar(value=2048)
-        self.p_value = tk.IntVar(value=10)
+        self.p_value = tk.StringVar(value="10")
+        self.p_values = {}  # 最近扫描读取或成功写入的值；来源显示在列表中
+        self.p_target = tk.StringVar(value="请在下方列表选择一个舵机")
 
         self.baudrate_var = tk.StringVar(value="1M (默认)")
         self.port_var = tk.StringVar()
@@ -314,22 +334,33 @@ class MidCalibrateApp:
         ttk.Label(p_row, text="P 值：", width=8).pack(side=tk.LEFT)
         ttk.Spinbox(p_row, from_=0, to=255, textvariable=self.p_value, width=8).pack(side=tk.LEFT, padx=5)
         ttk.Label(p_row, text="(范围 0~255，默认 10)", foreground="gray").pack(side=tk.LEFT)
+        ttk.Label(p_frame, textvariable=self.p_target).pack(anchor=tk.W, pady=2)
 
         p_btn_row = ttk.Frame(p_frame)
         p_btn_row.pack(fill=tk.X, pady=(6, 0))
-        self.p_btn = ttk.Button(p_btn_row, text="▶ 写入 P 参数", command=self._start_p_adjust, state=tk.DISABLED)
+        self.p_btn = ttk.Button(p_btn_row, text="▶ 写入选中舵机", command=self._start_p_adjust, state=tk.DISABLED)
         self.p_btn.pack(side=tk.LEFT, padx=5)
+        self.p_all_btn = ttk.Button(
+            p_btn_row, text="全部统一写入", command=lambda: self._start_p_adjust(all_servos=True),
+            state=tk.DISABLED)
+        self.p_all_btn.pack(side=tk.LEFT, padx=5)
 
         # ---- 舵机列表 ----
         list_frame = ttk.LabelFrame(self.root, text="已发现舵机", padding=5)
         list_frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=5)
 
-        columns = ("ID", "型号")
-        self.tree = ttk.Treeview(list_frame, columns=columns, show="headings", height=7)
+        columns = ("ID", "型号", "P", "来源")
+        self.tree = ttk.Treeview(list_frame, columns=columns, show="headings", height=7,
+                                 selectmode="browse")
         self.tree.heading("ID", text="ID")
         self.tree.heading("型号", text="型号")
         self.tree.column("ID", width=80, anchor="center")
-        self.tree.column("型号", width=300, anchor="center")
+        self.tree.column("型号", width=200, anchor="center")
+        self.tree.heading("P", text="P 值")
+        self.tree.column("P", width=100, anchor="center")
+        self.tree.heading("来源", text="P 值来源 / 状态")
+        self.tree.column("来源", width=190, anchor="center")
+        self.tree.bind("<<TreeviewSelect>>", self._on_servo_selected)
         tree_scroll = ttk.Scrollbar(list_frame, command=self.tree.yview)
         self.tree.configure(yscrollcommand=tree_scroll.set)
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -398,6 +429,8 @@ class MidCalibrateApp:
             self.ser.close()
             self.ser = None
         self.servo_list.clear()
+        self.p_values.clear()
+        self.p_target.set("请在下方列表选择一个舵机")
         self.tree.delete(*self.tree.get_children())
         self._log("[串口] 已关闭")
         self.open_btn.configure(state=tk.NORMAL)
@@ -405,12 +438,18 @@ class MidCalibrateApp:
         self.scan_btn.configure(state=tk.DISABLED)
         self.cal_btn.configure(state=tk.DISABLED)
         self.p_btn.configure(state=tk.DISABLED)
+        self.p_all_btn.configure(state=tk.DISABLED)
         self.stop_btn.configure(state=tk.DISABLED)
         self._set_status("串口已关闭")
 
     # ---- 扫描舵机 ----
     def _scan_servos(self):
         self.scan_btn.configure(state=tk.DISABLED)
+        self.close_btn.configure(state=tk.DISABLED)
+        self.cal_btn.configure(state=tk.DISABLED)
+        self.p_btn.configure(state=tk.DISABLED)
+        self.p_all_btn.configure(state=tk.DISABLED)
+        self.p_target.set("请在下方列表选择一个舵机")
         self._set_status("正在扫描舵机...")
         self._log("[扫描] 开始扫描 ID 1~10...")
         self.tree.delete(*self.tree.get_children())
@@ -421,29 +460,46 @@ class MidCalibrateApp:
 
     def _scan_thread(self):
         found = []
+        # 每次重新读取，不将上次写入值当成本次设备读回值。
+        p_values = {}
         for scan_id in range(1, 11):
             ok, model = ping_servo(self.ser, scan_id)
             if ok:
                 name = get_model_name(model)
                 found.append((scan_id, name))
                 self._log(f"  [发现] ID={scan_id}, 型号={name}")
+                try:
+                    p_val = read_p_gain(self.ser, scan_id)
+                except serial.SerialException as exc:
+                    p_val = None
+                    self._log(f"  [读取异常] ID={scan_id}: {exc}")
+                if p_val is None:
+                    self._log(f"  [读取失败] ID={scan_id} P 值读取失败，可重新扫描重试")
+                else:
+                    p_values[scan_id] = p_val
+                    self._log(f"  [读取] ID={scan_id}, P={p_val}")
 
         self.servo_list = found
+        self.p_values = p_values
         self.root.after(0, self._scan_done)
 
     def _scan_done(self):
         for sid, name in self.servo_list:
-            self.tree.insert("", tk.END, values=(sid, name))
+            self.tree.insert("", tk.END, iid=str(sid),
+                             values=(sid, name, self.p_values.get(sid, "未知"),
+                                     "扫描读取" if sid in self.p_values else "读取失败"))
         count = len(self.servo_list)
         self._log(f"[扫描] 完成，共发现 {count} 个舵机")
 
         if count > 0:
             self.cal_btn.configure(state=tk.NORMAL)
             self.p_btn.configure(state=tk.NORMAL)
+            self.p_all_btn.configure(state=tk.NORMAL)
             self._set_status(f"发现 {count} 个舵机 — 可使用\"中位标定\"或\"写入 P 参数\"")
         else:
             self._set_status("未发现任何舵机 — 请检查接线")
         self.scan_btn.configure(state=tk.NORMAL)
+        self.close_btn.configure(state=tk.NORMAL)
 
     # ---- 停止 ----
     def _stop_calibrate(self):
@@ -465,41 +521,79 @@ class MidCalibrateApp:
         return ok, "中位标定完成" if ok else "中位标定未响应"
 
     # ---- P 参数调节 ----
-    def _start_p_adjust(self):
+    def _on_servo_selected(self, _event=None):
+        selected = self.tree.selection()
+        if not selected:
+            self.p_target.set("请在下方列表选择一个舵机")
+            return
+        sid = int(selected[0])
+        self.p_target.set(f"当前目标：舵机 ID={sid}（单独写入不会修改其他舵机）")
+        self.p_value.set(self.p_values.get(sid, 10))
+
+    def _record_p_write(self, sid, p_val):
+        self.p_values[sid] = p_val
+        if self.tree.exists(str(sid)):
+            self.tree.set(str(sid), "P", p_val)
+            self.tree.set(str(sid), "来源", "已写入（未读回）")
+
+    def _start_p_adjust(self, all_servos=False):
         if not self.servo_list:
             messagebox.showwarning("提示", "请先扫描舵机！")
             return
-        p_val = self.p_value.get()
-        if not messagebox.askyesno("确认", f"将向 {len(self.servo_list)} 个舵机写入 P={p_val}，\n\n是否继续？"):
+        if all_servos:
+            targets = list(self.servo_list)
+        else:
+            selected = self.tree.selection()
+            targets = [(sid, name) for sid, name in self.servo_list if str(sid) in selected]
+            if len(targets) != 1:
+                messagebox.showwarning("提示", "请先在列表中选择一个舵机！")
+                return
+        try:
+            p_val = int(self.p_value.get())
+        except (tk.TclError, ValueError):
+            messagebox.showwarning("提示", "P 值必须是 0~255 的整数！")
+            return
+        if not 0 <= p_val <= 255:
+            messagebox.showwarning("提示", "P 值必须是 0~255 的整数！")
+            return
+        target_ids = ", ".join(str(sid) for sid, _ in targets)
+        if not messagebox.askyesno("确认", f"将向舵机 ID={target_ids} 写入 P={p_val}。\n"
+                                   "此操作会写入 EEPROM。\n\n是否继续？"):
             return
 
-        self._run_operation("P 参数写入", self._p_adjust_thread, self.p_btn)
+        # 在 GUI 线程冻结目标和值，运行期间切换选择或修改输入不会改变任务。
+        def worker(sid, _name):
+            ok = write_p_gain(self.ser, sid, p_val)
+            if ok:
+                self.root.after(0, lambda: self._record_p_write(sid, p_val))
+            return ok, f"P={p_val} 写入完成" if ok else f"P={p_val} 写入失败"
 
-    def _p_adjust_thread(self, sid, _name):
-        p_val = self.p_value.get()
-        ok = write_p_gain(self.ser, sid, p_val)
-        return ok, f"P={p_val} 写入完成" if ok else f"P={p_val} 写入失败"
+        self._run_operation("P 参数写入", worker, self.p_btn, targets=targets)
 
     # ---- 通用操作框架 ----
-    def _run_operation(self, op_name, worker_fn, btn):
+    def _run_operation(self, op_name, worker_fn, btn, targets=None):
         self.running = True
         btn.configure(state=tk.DISABLED)
         self.cal_btn.configure(state=tk.DISABLED)
         self.p_btn.configure(state=tk.DISABLED)
+        self.p_all_btn.configure(state=tk.DISABLED)
+        self.close_btn.configure(state=tk.DISABLED)
         self.scan_btn.configure(state=tk.DISABLED)
         self.stop_btn.configure(state=tk.NORMAL)
 
         thread = threading.Thread(
-            target=self._generic_thread, args=(op_name, worker_fn), daemon=True)
+            target=self._generic_thread,
+            args=(op_name, worker_fn, list(self.servo_list) if targets is None else list(targets)),
+            daemon=True)
         thread.start()
 
-    def _generic_thread(self, op_name, worker_fn):
-        total = len(self.servo_list)
+    def _generic_thread(self, op_name, worker_fn, targets):
+        total = len(targets)
         self.root.after(0, lambda: self.progress.configure(maximum=total, value=0))
         self._log(f"[{op_name}] 开始，共 {total} 个舵机")
 
         success = 0
-        for i, (sid, name) in enumerate(self.servo_list):
+        for i, (sid, name) in enumerate(targets):
             if not self.running:
                 self._log(f"[中断] 用户停止了操作")
                 break
@@ -508,22 +602,26 @@ class MidCalibrateApp:
             self.root.after(0, lambda idx=i: self.progress.configure(value=idx))
             self.root.after(0, lambda s=sid: self._set_status(f"正在处理 ID={s}..."))
 
-            ok, msg = worker_fn(sid, name)
+            try:
+                ok, msg = worker_fn(sid, name)
+            except Exception as exc:
+                ok, msg = False, f"操作异常: {exc}"
             if ok:
                 self._log(f"  [成功] ID={sid} {msg}")
                 success += 1
             else:
                 self._log(f"  [失败] ID={sid} {msg}")
 
-        self.root.after(0, self._op_done)
+        self.root.after(0, lambda: self._op_done(total))
         self._log(f"[完成] {op_name}结束！成功: {success}/{total}")
 
-    def _op_done(self):
+    def _op_done(self, total):
         self.running = False
-        total = len(self.servo_list)
         self.progress.configure(value=total)
         self.cal_btn.configure(state=tk.NORMAL)
         self.p_btn.configure(state=tk.NORMAL)
+        self.p_all_btn.configure(state=tk.NORMAL)
+        self.close_btn.configure(state=tk.NORMAL)
         self.scan_btn.configure(state=tk.NORMAL)
         self.stop_btn.configure(state=tk.DISABLED)
         self._set_status("操作完成")

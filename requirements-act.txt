@@ -1,0 +1,3 @@
+# Isolated .venv-act only. Do not upgrade the existing baseline/collection .venv.
+# Full resolved package versions are recorded after the local smoke test.
+lerobot[dataset]==0.7.1
