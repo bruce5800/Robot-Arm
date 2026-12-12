@@ -1,0 +1,2 @@
+# Add to .venv-act for isolated direction simulation; no hardware extras.
+mujoco==3.4.0
