@@ -283,4 +283,11 @@ class TargetObjectTracker:
 
         env_vec = np.asarray(ws_feat + wr_feat + shape_hint + dq_short + dq_med, dtype=np.float32)
         prompted_ws = draw_visual_prompt(ws_bgr_320x240, ws_pt, ws_bwbh)
-        return env_vec, prompted_ws, {"workspace_xy": ws_pt, "wrist_xy": wr_pt, "ws_visible": ws_match is not None}
+        wr_bwbh = (wr_match["bw"], wr_match["bh"]) if wr_match is not None else None
+        prompted_wr = draw_visual_prompt(wr_bgr_320x240, wr_pt, wr_bwbh)
+        return env_vec, prompted_ws, {
+            "workspace_xy": ws_pt,
+            "wrist_xy": wr_pt,
+            "ws_visible": ws_match is not None,
+            "prompted_wr": prompted_wr,
+        }
