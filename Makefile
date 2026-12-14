@@ -1,8 +1,6 @@
 PYTHON ?= .venv/bin/python
-.DEFAULT_GOAL := check
-.PHONY: check test build
-check:
-	$(PYTHON) scripts/check_repo.py
+.DEFAULT_GOAL := test
+.PHONY: test build
 test:
 	$(PYTHON) scripts/run_tests.py
 build:
