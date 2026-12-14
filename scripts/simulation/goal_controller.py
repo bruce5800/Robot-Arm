@@ -12,8 +12,10 @@ VISUAL_DIM=10
 
 class GoalSensors:
     """Causal RGB/calibration/proprioception observer plus command memory."""
-    def __init__(self):
-        self.tracker=CubeTracker();self.phase=0;self.closed_age=0.;self.locked_xy=None
+    def __init__(self,*,cube_side_m=.025,include_joint_state=True):
+        self.tracker=CubeTracker(cube_side_m=cube_side_m);self.phase=0;self.closed_age=0.;self.locked_xy=None
+        self.heights=HEIGHTS.copy();self.heights[1:3]=cube_side_m/2
+        self.include_joint_state=include_joint_state
         self.last_goal=None;self.previous_eef=None;self.previous_time=None
     def observe(self,observation,calibration,eef,tool_rotation,time_s):
         eef=np.asarray(eef).copy();xy=self.tracker.update(observation,calibration,locked=self.locked_xy is not None)
@@ -24,16 +26,16 @@ class GoalSensors:
         if self.previous_time is not None and time_s>self.previous_time+1e-8:
             velocity=(eef-self.previous_eef)/(time_s-self.previous_time)
         if self.last_goal is None:self.last_goal=eef.copy()
-        state=np.r_[observation['state'],eef,velocity,self.last_goal,np.eye(4)[self.phase],self.closed_age,tool_rotation[:2,2]]
+        state=np.r_[observation['state'] if self.include_joint_state else np.empty(0),eef,velocity,self.last_goal,np.eye(4)[self.phase],self.closed_age,tool_rotation[:2,2]]
         visual=np.r_[xy,base,base-eef[:2],self.tracker.last_visible,self.tracker.last_quality]
         self.previous_eef=eef;self.previous_time=time_s
-        assert state.shape==(STATE_DIM,) and visual.shape==(VISUAL_DIM,)
+        assert state.shape==((STATE_DIM if self.include_joint_state else 16),) and visual.shape==(VISUAL_DIM,)
         return {'state':state.astype(np.float32),'visual':visual.astype(np.float32),'base_xy':base.copy(),'eef':eef.copy(),'valid':valid}
     def action(self,phase,offset,packet):
         phase=int(phase)
         if self.locked_xy is not None and phase>=2:xy=self.locked_xy.copy()
         else:xy=packet['base_xy']+np.clip(np.asarray(offset),-.006,.006)
-        return np.r_[xy,HEIGHTS[phase]],float(GRIP[phase])
+        return np.r_[xy,self.heights[phase]],float(GRIP[phase])
     def commit(self,phase,goal,dt):
         phase=int(phase)
         if phase>=2:

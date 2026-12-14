@@ -49,6 +49,8 @@ npm --prefix apps/student_playground run build
 
 ## 活动入口
 
+实机20mm红色方块抓取正在准备，尚未运动或验收：见[实机抓取准备](docs/real_grasp_preparation.md)。2026-12-12只读检查已核实学生端与双相机；当前肩/肘P均100，六轴扭矩关闭，相机名称修正使用独立实机配置。相机内外参、实际模型/TCP/夹爪与保持能力仍需验证。
+
 | 功能 | 入口 | 硬件影响 |
 | --- | --- | --- |
 | 教师页面 | `apps/teacher_playground/teacher_bridge.py` | 串口只读；页面5173，桥接8766 |

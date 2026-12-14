@@ -30,7 +30,8 @@ def camera_axes(position,target):
     return ' '.join(map(str,np.r_[x,y]))
 
 
-def scene_xml():
+def scene_xml(*,cube_side_m=.025):
+    require(np.isfinite(cube_side_m) and .005<=cube_side_m<=.1,'物块边长需为5–100mm')
     cfg=json.loads((ROOT/'configs/simulation_direction_v1.json').read_text())
     robot=json.loads((ROOT/'configs/grasp_sim_v1.json').read_text())['robot_snapshot']
     _,_,xml,_=build_model(ROOT/cfg['urdf'],cfg);root=ET.fromstring(xml)
@@ -67,6 +68,10 @@ def scene_xml():
     ET.SubElement(cube,'freejoint',name='cube_free')
     ET.SubElement(cube,'geom',name='cube_geom',type='box',size='.0125 .0125 .0125',mass='.020',rgba='.9 .035 .025 1',
                   contype='4',conaffinity='3',friction='1.2 .01 .0001',condim='4',solref='.006 1',solimp='.95 .99 .001')
+    if cube_side_m!=.025:
+        half=cube_side_m/2
+        cube.set('pos',f'.155 0 {half}')
+        cube.find('geom').set('size',f'{half} {half} {half}')
     for i,a in enumerate(root.find('actuator')):
         a.set('kp','120' if i<5 else '12');a.set('kv','4' if i<5 else '.12')
         a.set('forcelimited','true');a.set('forcerange','-3 3' if i<5 else '-.35 .35')
@@ -74,8 +79,9 @@ def scene_xml():
 
 
 class GraspEnv:
-    def __init__(self, *, render=False, radius=.012, image_size=(192,256)):
-        self.xml,self.robot,self.mapping=scene_xml()
+    def __init__(self, *, render=False, radius=.012, image_size=(192,256),cube_side_m=.025):
+        self.cube_side_m=cube_side_m
+        self.xml,self.robot,self.mapping=scene_xml(cube_side_m=cube_side_m)
         self.model=mujoco.MjModel.from_xml_string(self.xml);self.data=mujoco.MjData(self.model)
         self.ik_data=mujoco.MjData(self.model);self.radius=radius;self.renderer=None
         self.site_id=mujoco.mj_name2id(self.model,mujoco.mjtObj.mjOBJ_SITE,'grasp_anchor')
@@ -116,7 +122,8 @@ class GraspEnv:
         if object_xy is not None:
             xy=np.asarray(object_xy,dtype=float)
             require(xy.shape==(2,) and np.isfinite(xy).all(),'物块初始位置异常')
-        self.data.qpos[6:9]=[*xy,.013];self.data.qpos[9:13]=[1,0,0,0]
+        start_z=.013 if self.cube_side_m==.025 else self.cube_side_m/2+.0005
+        self.data.qpos[6:9]=[*xy,start_z];self.data.qpos[9:13]=[1,0,0,0]
         mujoco.mj_forward(self.model,self.data)
         for _ in range(150):mujoco.mj_step(self.model,self.data)
         self.initial_cube=self.cube_position;self.clock=0.;self.times=[0.];self.positions=[self.reference]

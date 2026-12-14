@@ -18,8 +18,9 @@ def run(args):
     offline_cache();torch.set_num_threads(4);torch.manual_seed(20261212)
     require(args.device!='mps' or torch.backends.mps.is_available(),'MPS不可用')
     require(not args.output.exists(),'输出已存在')
-    train,m=arrays(args.dataset,'train');validation,_=arrays(args.dataset,'validation');stats=m['normalization']
-    p=make_policy(args.device,args.init);optimizer=torch.optim.AdamW(p.parameters(),lr=args.lr,weight_decay=1e-4)
+    train,m=arrays(args.dataset,'train',geometry_only=args.geometry_only);validation,_=arrays(args.dataset,'validation',geometry_only=args.geometry_only);stats=m['normalization']
+    require(not args.geometry_only or args.init is None,'几何16维版本需独立训练，不从36维权重直接初始化')
+    p=make_policy(args.device,args.init,state_dim=len(stats['state_mean']));optimizer=torch.optim.AdamW(p.parameters(),lr=args.lr,weight_decay=1e-4)
     def tensors(data):return {k:torch.as_tensor(v,device=args.device,dtype=torch.long if k=='phase' else torch.float32) for k,v in data.items()}
     tr=tensors(train);va=tensors(validation)
     class_count=np.bincount(train['phase'][:,0],minlength=4);cw=torch.tensor(np.sqrt(class_count.sum()/np.maximum(class_count,1)),device=args.device,dtype=torch.float32);cw/=cw.mean()
@@ -57,6 +58,8 @@ def run(args):
                 'deployment_ready':False,'scene_sha256':m['scene_sha256'],'dataset':str(args.dataset.resolve()),'metrics':metrics,
                 'action':'four learned stage logits plus camera-relative XY correction; fixed downward IK execution',
                 'uses_ground_truth_object_pose':False,'has_raw_image_backbone':False,'perception':'calibrated RGB red-cube geometry'}
+            marker['state_features']='measured_geometry16' if args.geometry_only else 'joint_history20_plus_geometry16'
+            marker['uses_joint_state_as_policy_input']=not args.geometry_only
             atomic_json(checkpoint/'goal_policy.json',marker);best={'checkpoint':str(checkpoint.resolve()),**metrics};atomic_json(args.output/'best.json',best)
         if epoch%5==0 or epoch==1:print(json.dumps(metrics),flush=True)
     atomic_json(args.output/'result.json',{'completed':True,'best':best,'epochs':args.epochs,'elapsed_s':time.monotonic()-started})
@@ -67,4 +70,5 @@ if __name__=='__main__':
     p=argparse.ArgumentParser();p.add_argument('--dataset',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
     p.add_argument('--epochs',type=int,default=60);p.add_argument('--batch',type=int,default=128);p.add_argument('--lr',type=float,default=.0003)
     p.add_argument('--device',choices=['mps','cpu'],default='mps');p.add_argument('--init',type=Path)
+    p.add_argument('--geometry-only',action='store_true')
     run(p.parse_args())

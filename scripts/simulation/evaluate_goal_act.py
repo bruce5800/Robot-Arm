@@ -35,7 +35,7 @@ def run(args):
     import torch
     torch.set_num_threads(4);require(not args.output.exists(),'拒绝覆盖结果')
     policy,meta=restore(args.checkpoint,args.device);policy.eval();args.output.mkdir(parents=True)
-    env=GraspEnv(render=True,image_size=(384,512));trials=cases(args)
+    env=GraspEnv(render=True,image_size=(384,512),cube_side_m=args.cube_side_mm/1000);trials=cases(args)
     require(trials,'没有测试位置')
     for name in ('grasp_env.py','goal_controller.py','vision_goal.py','evaluate_goal_act.py'):
         shutil.copyfile(Path(__file__).with_name(name),args.output/name)
@@ -44,7 +44,8 @@ def run(args):
     except OSError:font=ImageFont.load_default()
     result={'kind':'calibrated_RGB_geometry_plus_learned_stage_ACT_plus_IK','weights_sha256':meta['weights_sha256'],
         'checkpoint':str(args.checkpoint.resolve()),'policy_has_raw_image_backbone':False,'oracle_input':False,'expert_fallback':False,
-        'perception_priors':'known red25mm cube, table plane, synthetic camera calibration','cartesian_step_m':.004,
+        'perception_priors':f'known red{args.cube_side_mm:g}mm cube, table plane, synthetic camera calibration','cartesian_step_m':.004,
+        'cube_side_mm':args.cube_side_mm,'training_cube_side_mm':25.,
         'robot_model_gravity_feedforward':True,'world_gravity_m_s2':[0,0,-9.81],'cube_mass_kg':.020,'friction':1.2,
         'success_criterion':'lift>35mm, bilateral pad forces>0.03N, speed<0.03m/s continuously>=1s and held at end',
         'scene_sha256':hashlib.sha256(env.xml.encode()).hexdigest(),'hardware_accessed':False,'deployment_ready':False,
@@ -53,7 +54,7 @@ def run(args):
     started=time.monotonic()
     try:
         for case in trials:
-            obs=env.reset(case['seed'],case['xy']);initial=env.initial_cube.copy();s=GoalSensors()
+            obs=env.reset(case['seed'],case['xy']);initial=env.initial_cube.copy();s=GoalSensors(cube_side_m=env.cube_side_m)
             frames=[];records={k:[] for k in ('state','visual','base_xy','phase','offset','goal','command','cube','pad_force','hold','velocity','perceived_xy','eef','ik_error')}
             record_video=not args.no_video and (not args.video_cases or case['name'] in args.video_cases)
             for step in range(args.max_steps):
@@ -104,4 +105,5 @@ if __name__=='__main__':
     p.add_argument('--max-steps',type=int,default=200);p.add_argument('--device',choices=['cpu','mps'],default='cpu')
     p.add_argument('--blank-images',action='store_true');p.add_argument('--constant-phase',type=int,choices=range(4))
     p.add_argument('--video-cases',nargs='*',default=[])
+    p.add_argument('--cube-side-mm',type=float,default=25.)
     p.add_argument('--no-video',action='store_true');run(p.parse_args())

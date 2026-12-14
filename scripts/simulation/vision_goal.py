@@ -21,9 +21,16 @@ def red_box(image):
 
 
 def project(points,camera):
-    h,w=camera['size'];f=.5*h/np.tan(np.deg2rad(camera['fovy']/2))
     xyz=(np.asarray(points)-camera['position'])@camera['rotation']
     depth=-xyz[:,2]
+    if np.any(depth<=1e-6):
+        raise ValueError('projected object must be in front of the camera')
+    if 'camera_matrix' in camera:
+        K=np.asarray(camera['camera_matrix'],dtype=float)
+        distortion=np.asarray(camera['distortion'],dtype=float)
+        uv,_=cv2.projectPoints(xyz*np.array([1.,-1.,-1.]),np.zeros(3),np.zeros(3),K,distortion)
+        return uv.reshape(-1,2)
+    h,w=camera['size'];f=.5*h/np.tan(np.deg2rad(camera['fovy']/2))
     uv=np.stack(((w-1)/2+f*xyz[:,0]/depth,(h-1)/2-f*xyz[:,1]/depth),axis=1)
     return uv
 
@@ -43,10 +50,20 @@ def projected_box(xy,camera,*,cube_side_m=.025):
 
 def fit_cube_xy(box,camera,*,cube_side_m=.025):
     half=cube_half_size(cube_side_m)
-    h,w=camera['size'];f=.5*h/np.tan(np.deg2rad(camera['fovy']/2))
     u=(box[0]+box[1])/2;v=(box[2]+box[3])/2
-    ray=camera['rotation']@np.array([(u-(w-1)/2)/f,-(v-(h-1)/2)/f,-1.])
+    if 'camera_matrix' in camera:
+        K=np.asarray(camera['camera_matrix'],dtype=float)
+        distortion=np.asarray(camera['distortion'],dtype=float)
+        normalized=cv2.undistortPoints(np.array([[[u,v]]]),K,distortion).reshape(2)
+        ray=camera['rotation']@np.r_[normalized[0],-normalized[1],-1.]
+    else:
+        h,w=camera['size'];f=.5*h/np.tan(np.deg2rad(camera['fovy']/2))
+        ray=camera['rotation']@np.array([(u-(w-1)/2)/f,-(v-(h-1)/2)/f,-1.])
+    if abs(ray[2])<1e-6:
+        raise ValueError('camera ray is parallel to the table plane')
     distance=(half-camera['position'][2])/ray[2]
+    if distance<=0:
+        raise ValueError('table plane is behind the camera')
     xy=(camera['position']+distance*ray)[:2]
     for _ in range(10):
         predicted=projected_box(xy,camera,cube_side_m=cube_side_m);error=box-predicted
@@ -68,7 +85,11 @@ class CubeTracker:
         for name in ('workspace','wrist'):
             found=red_box(images[name]);visible.append(float(found is not None))
             if found is None:quality.append(0.);continue
-            box,area=found;xy,error=fit_cube_xy(box,calibrations[name],cube_side_m=self.cube_side_m)
+            box,area=found
+            try:
+                xy,error=fit_cube_xy(box,calibrations[name],cube_side_m=self.cube_side_m)
+            except (ValueError,np.linalg.LinAlgError):
+                quality.append(0.);continue
             valid=error<1.4 and .08<xy[0]<.25 and abs(xy[1])<.12
             quality.append(float(np.exp(-error)) if valid else 0.)
             if valid:observations.append((xy,quality[-1],name))

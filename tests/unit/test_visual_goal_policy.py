@@ -13,7 +13,7 @@ from goal_controller import GoalSensors
 
 class VisualGoalSensorsTests(unittest.TestCase):
     def camera(self):
-        return {'position':np.array([.155,0,.3]),'rotation':np.diag([1.,-1.,-1.]),'size':(384,512),'fovy':48.}
+        return {'position':np.array([.155,0,.3]),'rotation':np.eye(3),'size':(384,512),'fovy':48.}
     def test_calibrated_box_fit_recovers_positions(self):
         camera=self.camera()
         for xy in ([.14,-.015],[.155,0],[.17,.015]):
@@ -42,6 +42,27 @@ class VisualGoalSensorsTests(unittest.TestCase):
         self.assertGreater(wrong_error,1.)
         for value in (0,-.02,float('nan'),float('inf'),.2):
             with self.assertRaises(ValueError):CubeTracker(cube_side_m=value)
+
+    def test_measured_intrinsics_and_distortion_are_used_for_20mm_cube(self):
+        camera=self.camera()
+        camera.pop('fovy')
+        camera.update(camera_matrix=[[580.,0,253.],[0,575.,194.],[0,0,1.]],
+                      distortion=[-.2,.05,.001,-.002,0.])
+        xy=np.array([.172,-.022])
+        box=projected_box(xy,camera,cube_side_m=.02)
+        estimated,error=fit_cube_xy(box,camera,cube_side_m=.02)
+        np.testing.assert_allclose(estimated,xy,atol=1e-7)
+        self.assertLess(error,1e-5)
+        camera['position'][2]=-.3
+        with self.assertRaises(ValueError):projected_box(xy,camera,cube_side_m=.02)
+
+    def test_20mm_stage_height_is_explicitly_separate_from_25mm_default(self):
+        p={'base_xy':np.array([.15,0.])}
+        for side in (.020,.025):
+            sensor=GoalSensors(cube_side_m=side)
+            self.assertEqual(sensor.action(1,[0,0],p)[0][2],side/2)
+            self.assertEqual(sensor.action(2,[0,0],p)[0][2],side/2)
+            self.assertEqual(sensor.action(3,[0,0],p)[0][2],.060)
 
     def test_chosen_grasp_xy_is_latched_from_issued_command(self):
         s=GoalSensors();p={'base_xy':np.array([.15,.003])}

@@ -1,0 +1,14 @@
+{
+  "kind": "charuco",
+  "squares": [
+    8,
+    7
+  ],
+  "square_mm": 20.0,
+  "marker_ratio": 0.7,
+  "dictionary": "DICT_4X4_50",
+  "legacy_pattern": false,
+  "opencv_version": "5.1.0",
+  "printed_scale_verified": false,
+  "instructions": "Print PDF A4 at 100%, no fit-to-page; measure 100mm ruler and actual square length."
+}

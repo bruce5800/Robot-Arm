@@ -24,6 +24,7 @@ configs/*.bak
 configs/hardware_state.last_observed.json
 
 # Data/model artifacts, not source-controlled; preserve directory guides
+data/
 data/diagnostics/**
 !data/diagnostics/README.md
 data/demonstrations/**
