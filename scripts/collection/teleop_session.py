@@ -303,6 +303,24 @@ def count_existing_success_episodes(output_dir: Path) -> int:
     return total
 
 
+def count_per_label_success_episodes(output_dir: Path) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    if not output_dir.exists():
+        return counts
+    for ep in output_dir.glob("*.episode"):
+        meta_file = ep / "metadata.json"
+        if meta_file.exists():
+            try:
+                m = json.loads(meta_file.read_text())
+                if m.get("success") is True and m.get("record_kind") == "leader_follower_teleop":
+                    tgt = m.get("target_object") or {}
+                    lbl = tgt.get("label", "red_cube")
+                    counts[lbl] = counts.get(lbl, 0) + 1
+            except Exception:
+                pass
+    return counts
+
+
 class TeleopSession:
     """Owns both arms + NativeCameraPair on a single worker thread."""
 
@@ -351,6 +369,7 @@ class TeleopSession:
         self.record_max_duration: float = 45.0
         self.record_elapsed: float = 0.0
         self.success_count: int = 0
+        self.per_label_counts: dict[str, int] = {}
         self.last_saved_path: str = ""
         self.error: str | None = None
 
@@ -373,6 +392,7 @@ class TeleopSession:
         self.home_student_ticks = self.robot_cfg.get("home_student_ticks")
         self.cam_cfg = resolve_native_camera_config(self.cam_cfg_path)
         self.success_count = count_existing_success_episodes(self.output_dir)
+        self.per_label_counts = count_per_label_success_episodes(self.output_dir)
 
         self.stack = ExitStack()
         try:
@@ -468,7 +488,7 @@ class TeleopSession:
             if errors:
                 raise RuntimeError("部分关节卸力未确认: " + ", ".join(errors))
 
-    def start_recording(self, task: str = "pick_red_cube_to_plate", max_duration: float = 45.0):
+    def start_recording(self, task: str = "pick_red_cube_to_plate", max_duration: float = 45.0, target_object: dict | None = None):
         if not self.connected or not self.motion_enabled:
             raise RuntimeError("请先开启【主从跟随】，再开始录制")
         if self.state == "aligning":
@@ -492,6 +512,7 @@ class TeleopSession:
             "action_semantics": "student_commanded_goal_ticks",
             "gripper_offset_ticks": self.gripper_offset_ticks,
             "home_student_ticks": self.home_student_ticks,
+            "target_object": target_object,
         }
         self.recorder = AsyncEpisodeRecorder(self.output_dir, meta, self.robot_cfg, self.cam_cfg)
         now = time.monotonic()
@@ -515,6 +536,7 @@ class TeleopSession:
         self.recorder = None
         self.last_saved_path = str(path)
         self.success_count = count_existing_success_episodes(self.output_dir)
+        self.per_label_counts = count_per_label_success_episodes(self.output_dir)
         if self.connected:
             self.state = "following" if self.motion_enabled else "preview"
         return str(path)
@@ -668,6 +690,7 @@ class TeleopSession:
             "frame_count": self.recorder.count if self.recorder is not None else 0,
             "record_elapsed": round(self.record_elapsed, 1),
             "success_count": self.success_count,
+            "per_label_counts": dict(self.per_label_counts),
             "last_saved_path": self.last_saved_path,
             "error": self.error,
         }

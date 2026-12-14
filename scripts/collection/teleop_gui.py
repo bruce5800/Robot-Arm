@@ -16,7 +16,14 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(ROOT / "scripts" / "training"))
 from teleop_session import CAMERAS, TeleopSession
+from multi_object_tracker import (
+    OBJECT_LABELS_ZH,
+    detect_objects,
+    pick_object_by_label,
+    pick_object_near_point,
+)
 
 JOINT_NAMES = ("1 底座", "2 肩部", "3 肘部", "4 腕俯仰", "5 腕旋转", "6 夹爪")
 
@@ -117,28 +124,36 @@ class SessionWorker:
 
 
 class TeleopCollectionApp:
-    def __init__(self, root: tk.Tk, target_episodes: int = 50):
+    def __init__(self, root: tk.Tk, target_episodes: int = 50, multi_object: bool = False, output_dir: str | None = None):
         self.root = root
         self.target_episodes = target_episodes
-        self.root.title("主从遥操作与双视角示教采集 (SO-100 / ACT)")
+        self.multi_object = multi_object
+        title = "多物体点选 · 主从遥操作示教采集 (ACT v4)" if multi_object else "主从遥操作与双视角示教采集 (SO-100 / ACT)"
+        self.root.title(title)
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        w, h = min(1360, max(980, sw - 60)), min(880, max(680, sh - 90))
+        w, h = min(1360, max(980, sw - 60)), min(900, max(700, sh - 80))
         root.geometry(f"{w}x{h}+25+25")
-        root.minsize(960, 660)
+        root.minsize(960, 680)
 
         self.worker = SessionWorker()
         self.busy = False
         self.photos: dict[str, tk.PhotoImage] = {}
         self.rendered_keys: dict[str, tuple] = {}
         self.latest: dict = {}
+        self.detected_ws_objects: list[dict] = []
+        self.selected_target: dict | None = None
+        self._ws_render_rect: tuple[int, int, int, int] = (0, 0, 1, 1)  # (x0, y0, tw, th) on workspace canvas
 
+        default_out = ROOT / ("data/teleop_multi_object" if multi_object else "data/teleop_demonstrations")
         self.robot_cfg_var = tk.StringVar(value=str(ROOT / "configs/robot.teleop.local.json"))
         self.cam_cfg_var = tk.StringVar(value=str(ROOT / "configs/cameras.teleop.local.json"))
-        self.output_dir_var = tk.StringVar(value=str(ROOT / "data/teleop_demonstrations"))
-        self.task_var = tk.StringVar(value="pick_red_cube_to_plate")
+        self.output_dir_var = tk.StringVar(value=str(output_dir or default_out))
+        self.task_var = tk.StringVar(value="pick_selected_object_to_plate" if multi_object else "pick_red_cube_to_plate")
 
         self.banner_var = tk.StringVar(value="第 1 步：点击【1. 连接双臂与相机】查看实时画面")
         self.progress_var = tk.StringVar(value=f"成功示教：0 / {self.target_episodes} 条")
+        self.target_var = tk.StringVar(value="当前目标：未选中（请在左侧画面用鼠标点一下要抓的物体）")
+        self.per_obj_var = tk.StringVar(value="各物体进度：红圆:0 黄:0 棕:0 大蓝:0 长蓝:0 红块:0")
         self.home_var = tk.StringVar(value="起始姿态(Home)：未设置（开启跟随后摆好准备姿态点【设为Home】）")
         self.telemetry_var = tk.StringVar(value="控制频率: — Hz  |  最高温度: — ℃  |  电压: — V")
         self.offset_var = tk.StringVar(value="夹爪偏移: 0")
@@ -213,9 +228,34 @@ class TeleopCollectionApp:
         self.btn_disconnect = ttk.Button(bar, text="断开", command=self.on_disconnect)
         self.btn_disconnect.pack(side="right", padx=4)
 
-        # Row 3: Dual camera canvases
+        # Row 3: Multi-object target selector bar (shown in multi_object mode)
+        if self.multi_object:
+            main.rowconfigure(4, weight=1)
+            sel_bar = ttk.Frame(main)
+            sel_bar.grid(row=3, column=0, sticky="ew", pady=(0, 6))
+            self.target_lbl = tk.Label(
+                sel_bar, textvariable=self.target_var, bg="#fef3c7", fg="#92400e",
+                font=("Helvetica", 12, "bold"), padx=10, pady=4
+            )
+            self.target_lbl.pack(side="left", padx=(0, 10))
+            for lbl_key, short_zh in (
+                ("red_cylinder", "红圆柱"),
+                ("yellow_cube", "黄方块"),
+                ("brown_cube", "棕方块"),
+                ("blue_cube", "大蓝块"),
+                ("blue_bar", "蓝长条"),
+                ("red_cube", "红方块"),
+            ):
+                ttk.Button(sel_bar, text=short_zh, command=lambda k=lbl_key: self.on_select_by_label(k)).pack(side="left", padx=2)
+            ttk.Label(sel_bar, textvariable=self.per_obj_var, foreground="#1e40af", font=("Helvetica", 11, "bold")).pack(side="right")
+            cam_row, bot_row = 4, 5
+        else:
+            main.rowconfigure(3, weight=1)
+            cam_row, bot_row = 3, 4
+
+        # Dual camera canvases
         cam_area = ttk.Frame(main)
-        cam_area.grid(row=3, column=0, sticky="nsew", pady=(0, 8))
+        cam_area.grid(row=cam_row, column=0, sticky="nsew", pady=(0, 8))
         cam_area.columnconfigure(0, weight=1)
         cam_area.columnconfigure(1, weight=1)
         cam_area.rowconfigure(0, weight=1)
@@ -238,13 +278,15 @@ class TeleopCollectionApp:
             self.img_items[cname] = cv.create_image(10, 10, anchor="center")
             self.txt_items[cname] = cv.create_text(200, 150, text="等待连接相机…", fill="#94a3b8", font=("Helvetica", 15))
             cv.bind("<Configure>", lambda e, n=cname: self._center_canvas(n))
+            if cname == "workspace" and self.multi_object:
+                cv.bind("<Button-1>", self.on_workspace_click)
             ivar = tk.StringVar(value="未连接")
             self.cam_info_vars[cname] = ivar
             ttk.Label(card, textvariable=ivar, foreground="#475569").grid(row=2, column=0, sticky="w")
 
-        # Row 4: Home status + Gripper fine-tune + Joint readouts
+        # Bottom: Home status + Gripper fine-tune + Joint readouts
         bottom = ttk.Frame(main)
-        bottom.grid(row=4, column=0, sticky="ew")
+        bottom.grid(row=bot_row, column=0, sticky="ew")
         bottom.columnconfigure(0, weight=1)
 
         info_row = ttk.Frame(bottom)
@@ -365,12 +407,56 @@ class TeleopCollectionApp:
         cur = 0 if reset else int(self.latest.get("gripper_offset_ticks", 0)) + delta
         self._send("gripper_offset", cur)
 
+    def on_workspace_click(self, event):
+        if not self.multi_object or self.latest.get("state") == "recording":
+            return
+        x0, y0, tw, th = self._ws_render_rect
+        if tw <= 1 or th <= 1:
+            return
+        nx = (event.x - x0) / float(tw)
+        ny = (event.y - y0) / float(th)
+        if not (0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0):
+            return
+        obj = pick_object_near_point(self.detected_ws_objects, nx, ny, max_dist=0.18)
+        if obj is None:
+            self.log_msg(f"点击 ({nx:.2f}, {ny:.2f}) 附近未识别到物体，请直接点物体中心")
+            return
+        self._set_selected_target(obj)
+
+    def on_select_by_label(self, label: str):
+        if self.latest.get("state") == "recording":
+            return
+        obj = pick_object_by_label(self.detected_ws_objects, label)
+        if obj is None:
+            self.log_msg(f"当前画面未检测到 {OBJECT_LABELS_ZH.get(label, label)}，请检查摆放或直接用鼠标点击")
+            return
+        self._set_selected_target(obj)
+
+    def _set_selected_target(self, obj: dict):
+        self.selected_target = {
+            "label": obj["label"],
+            "label_zh": obj["label_zh"],
+            "color": obj["color"],
+            "init_ws_xy": [round(obj["cx"], 4), round(obj["cy"], 4)],
+            "init_lin_size": round(obj["lin_size"], 4),
+            "init_aspect": round(obj["aspect"], 3),
+        }
+        self.target_var.set(f"★ 已锁定目标：{obj['label_zh']} ({obj['cx']:.2f}, {obj['cy']:.2f})")
+        if hasattr(self, "target_lbl"):
+            self.target_lbl.configure(bg="#bbf7d0", fg="#14532d")
+        self.rendered_keys.pop("workspace", None)
+        self.root.focus_set()
+
     def on_toggle_record(self):
         st = self.latest.get("state")
         if st == "recording":
             self._send("stop_rec")
         elif st == "following":
-            self._send("start_rec", self.task_var.get(), 45.0)
+            if self.multi_object and self.selected_target is None:
+                self.log_msg("⚠️ 请先在左侧画面上鼠标点一下这次要抓的目标物体，再按空格开录！")
+                self.root.bell()
+                return
+            self._send("start_rec", self.task_var.get(), 45.0, self.selected_target)
         elif st == "review":
             self.log_msg("提示：请先按【回车/S】保存上一条，或按【D】丢弃，再按空格录下一条")
         else:
@@ -383,18 +469,40 @@ class TeleopCollectionApp:
     def on_label(self, label: str):
         if self.latest.get("state") == "review":
             self._send("label", label)
+            if self.multi_object:
+                self.selected_target = None
+                self.target_var.set("当前目标：未选中（请先在左侧画面点一下下一条要抓的物体）")
+                if hasattr(self, "target_lbl"):
+                    self.target_lbl.configure(bg="#fef3c7", fg="#92400e")
 
     def _render_camera(self, name: str, frame: dict):
         cv = self.canvases[name]
         cw, ch = max(1, cv.winfo_width() - 8), max(1, cv.winfo_height() - 8)
-        key = (frame["sequence"], cw, ch)
+        sel_key = tuple(self.selected_target["init_ws_xy"]) if (name == "workspace" and self.selected_target) else None
+        key = (frame["sequence"], cw, ch, sel_key)
         if self.rendered_keys.get(name) == key:
             return
         arr = np.frombuffer(frame["bytes"], dtype=np.uint8)
         bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if bgr is None:
             return
+        if name == "workspace" and self.multi_object:
+            objs = detect_objects(bgr, is_workspace=True)
+            self.detected_ws_objects = objs
+            for o in objs:
+                x, y, bw, bh = o["bbox_px"]
+                cv2.rectangle(bgr, (x, y), (x + bw, y + bh), (255, 220, 0), 1)
+                cv2.putText(bgr, o["label"], (x, max(14, y - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 220, 0), 1)
+            if self.selected_target is not None:
+                sx, sy = self.selected_target["init_ws_xy"]
+                px, py = int(sx * bgr.shape[1]), int(sy * bgr.shape[0])
+                cv2.circle(bgr, (px, py), 24, (0, 255, 0), 3)
+                cv2.drawMarker(bgr, (px, py), (0, 255, 0), markerType=cv2.MARKER_CROSS, markerSize=24, thickness=2)
         tw, th = fit_size(bgr.shape[1], bgr.shape[0], cw, ch)
+        if name == "workspace":
+            x0 = (cv.winfo_width() - tw) // 2
+            y0 = (cv.winfo_height() - th) // 2
+            self._ws_render_rect = (x0, y0, tw, th)
         resized = cv2.resize(bgr, (tw, th))
         rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
         header = f"P6\n{tw} {th}\n255\n".encode()
@@ -430,6 +538,13 @@ class TeleopCollectionApp:
         sc = snap.get("success_count", 0)
         self.progress_var.set(f"成功示教：{sc} / {self.target_episodes} 条")
         self.pbar["value"] = min(sc, self.target_episodes)
+        if self.multi_object:
+            plc = snap.get("per_label_counts", {})
+            self.per_obj_var.set(
+                f"红圆:{plc.get('red_cylinder',0)} 黄:{plc.get('yellow_cube',0)} "
+                f"棕:{plc.get('brown_cube',0)} 大蓝:{plc.get('blue_cube',0)} "
+                f"长蓝:{plc.get('blue_bar',0)} 红块:{plc.get('red_cube',0)}"
+            )
 
         # Banner state
         if st == "disconnected":
@@ -531,9 +646,11 @@ class TeleopCollectionApp:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--target-episodes", type=int, default=50)
+    parser.add_argument("--multi-object", action="store_true")
+    parser.add_argument("--output-dir", type=str, default=None)
     args = parser.parse_args()
     root = tk.Tk()
-    TeleopCollectionApp(root, target_episodes=args.target_episodes)
+    TeleopCollectionApp(root, target_episodes=args.target_episodes, multi_object=args.multi_object, output_dir=args.output_dir)
     root.mainloop()
 
 
