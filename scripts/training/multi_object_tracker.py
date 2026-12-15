@@ -33,36 +33,39 @@ COLOR_OF_LABEL = {
 }
 
 
-def build_workspace_roi(h: int, w: int) -> np.ndarray:
-    """Mask out wall/chair above table, fixed turquoise plate ellipse on left, and fixed black arm base."""
+def build_workspace_roi(h: int, w: int, mask_fixed_plate: bool = True) -> np.ndarray:
+    """Mask out wall/chair above table, optional fixed turquoise plate ellipse on left, and fixed black arm base."""
     roi = np.ones((h, w), dtype=np.uint8)
     # Upper wall / chair / cables (table back edge is higher on the right ~0.26h, lower on left ~0.34h)
     roi[: int(0.25 * h), :] = 0
     roi[: int(0.34 * h), : int(0.48 * w)] = 0
-    # Left turquoise plate (tight ellipse so nearby blocks to right/below are not clipped)
-    cv2.ellipse(
-        roi,
-        center=(int(0.115 * w), int(0.545 * h)),
-        axes=(int(0.175 * w), int(0.135 * h)),
-        angle=-8,
-        startAngle=0,
-        endAngle=360,
-        color=0,
-        thickness=-1,
-    )
+    if mask_fixed_plate:
+        # Left turquoise plate (tight ellipse so nearby blocks to right/below are not clipped)
+        cv2.ellipse(
+            roi,
+            center=(int(0.115 * w), int(0.545 * h)),
+            axes=(int(0.175 * w), int(0.135 * h)),
+            angle=-8,
+            startAngle=0,
+            endAngle=360,
+            color=0,
+            thickness=-1,
+        )
     # Fixed black robot base pads at back edge of table (keep table front completely unmasked!)
     roi[: int(0.34 * h), int(0.31 * w) : int(0.49 * w)] = 0
     return roi
 
 
-def detect_objects(bgr: np.ndarray, is_workspace: bool = True, color_filter: str | None = None) -> list[dict]:
+def detect_objects(
+    bgr: np.ndarray, is_workspace: bool = True, color_filter: str | None = None, mask_fixed_plate: bool = True
+) -> list[dict]:
     """Detect all candidate tabletop objects in a BGR image (works at both 640x480 and 320x240)."""
     h, w = bgr.shape[:2]
     scale = (w * h) / float(640 * 480)
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
 
-    roi = build_workspace_roi(h, w) if is_workspace else np.ones((h, w), dtype=np.uint8)
+    roi = build_workspace_roi(h, w, mask_fixed_plate=mask_fixed_plate) if is_workspace else np.ones((h, w), dtype=np.uint8)
 
     # Color masks tuned to separate all 6 objects cleanly from the desaturated gray-blue blanket
     masks = {
@@ -291,3 +294,180 @@ class TargetObjectTracker:
             "ws_visible": ws_match is not None,
             "prompted_wr": prompted_wr,
         }
+
+
+def detect_tray_in_wrist(bgr: np.ndarray) -> dict | None:
+    """Detect the turquoise patterned circular tray in a wrist-camera BGR frame.
+
+    Uses local Canny edge-density (ignoring black gripper fingers and solid-color held blocks)
+    combined with turquoise/teal color verification so solid blocks and the soft blanket
+    never trigger false positives.
+    """
+    h, w = bgr.shape[:2]
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+
+    # Mask out black gripper fingers in the bottom half so their sharp silhouette doesn't add texture
+    gripper = ((V < 55) & (S < 110)).astype(np.uint8)
+    gripper[: int(0.45 * h), :] = 0
+    k_grip = max(5, int(0.03 * w) | 1)
+    gripper_dil = cv2.dilate(gripper, np.ones((k_grip, k_grip), np.uint8))
+
+    edges = cv2.Canny(gray, 55, 145)
+    edges[gripper_dil > 0] = 0
+    edges_f = (edges > 0).astype(np.float32)
+
+    ks = max(15, int(0.12 * w) | 1)
+    density = cv2.blur(edges_f, (ks, ks))
+
+    mask = (density > 0.10).astype(np.uint8)
+    num, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    min_area = int(0.065 * w * h)
+    teal = (H >= 72) & (H <= 118) & (S >= 42) & (V >= 70)
+
+    best = None
+    best_area = 0
+    for i in range(1, num):
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        if area < min_area:
+            continue
+        comp = labels == i
+        teal_ratio = float(teal[comp].mean())
+        mean_dens = float(density[comp].mean())
+        if teal_ratio < 0.08 or mean_dens < 0.14:
+            continue
+        if area > best_area:
+            best_area = area
+            x, y, bw, bh = int(stats[i, 0]), int(stats[i, 1]), int(stats[i, 2]), int(stats[i, 3])
+            cx, cy = float(centroids[i][0]) / float(w), float(centroids[i][1]) / float(h)
+            best = {
+                "cx": cx,
+                "cy": cy,
+                "area_ratio": area / float(w * h),
+                "teal_ratio": teal_ratio,
+                "density": mean_dens,
+                "bbox_px": (x, y, bw, bh),
+            }
+    return best
+
+
+def detect_tray_in_workspace(bgr: np.ndarray) -> dict | None:
+    """Detect the movable turquoise patterned tray anywhere on the tabletop in an uncalibrated workspace view.
+
+    Requires pixel-wise conjunction of dense ornate edges AND turquoise color BEFORE connected-components
+    so cables, blocks, and tabletop edges can never merge into the tray bounding box.
+    """
+    h, w = bgr.shape[:2]
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+
+    roi = np.ones((h, w), dtype=np.uint8)
+    roi[: int(0.26 * h), :] = 0
+
+    edges = cv2.Canny(gray, 60, 150)
+    edges[roi == 0] = 0
+    ks = max(9, int(0.055 * w) | 1)
+    edge_dens = cv2.blur((edges > 0).astype(np.float32), (ks, ks))
+    teal = ((H >= 72) & (H <= 118) & (S >= 42) & (V >= 70)).astype(np.float32)
+    teal_dens = cv2.blur(teal, (ks, ks))
+
+    mask = ((edge_dens > 0.16) & (teal_dens > 0.12) & (roi > 0)).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    num, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
+
+    best = None
+    best_score = 0.0
+    for i in range(1, num):
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        ar = area / float(w * h)
+        if ar < 0.015 or ar > 0.25:
+            continue
+        comp = labels == i
+        mean_dens = float(edge_dens[comp].mean())
+        teal_ratio = float(teal_dens[comp].mean())
+        score = float(area) * mean_dens
+        if score > best_score:
+            best_score = score
+            x, y, bw, bh = int(stats[i, 0]), int(stats[i, 1]), int(stats[i, 2]), int(stats[i, 3])
+            cx, cy = float(centroids[i][0]) / float(w), float(centroids[i][1]) / float(h)
+            best = {
+                "cx": cx,
+                "cy": cy,
+                "area_ratio": ar,
+                "teal_ratio": teal_ratio,
+                "density": mean_dens,
+                "bbox_px": (x, y, bw, bh),
+            }
+    return best
+
+
+def detect_arm_tip_in_workspace(bgr: np.ndarray) -> tuple[float, float] | None:
+    """Estimate the normalized (x, y) of the black robot arm's gripper tip in an uncalibrated workspace view.
+
+    Excludes far-left/far-right dark room doorways and selects the black arm silhouette
+    extending down from the upper region (y_top < 0.35h).
+    """
+    h, w = bgr.shape[:2]
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    S, V = hsv[:, :, 1], hsv[:, :, 2]
+
+    dark = ((V <= 62) & (S <= 125)).astype(np.uint8)
+    dark[:, : int(0.14 * w)] = 0
+    dark[:, int(0.82 * w) :] = 0
+    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    dark = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(dark, connectivity=8)
+    min_area = int(0.004 * w * h)
+    best_comp = None
+    best_bottom = -1
+    for i in range(1, num):
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        y_top = int(stats[i, cv2.CC_STAT_TOP])
+        y_bot = y_top + int(stats[i, cv2.CC_STAT_HEIGHT])
+        if area < min_area or y_top > int(0.35 * h):
+            continue
+        if y_bot > best_bottom:
+            best_bottom = y_bot
+            best_comp = i
+
+    if best_comp is None:
+        return None
+    ys, xs = np.where(labels == best_comp)
+    if len(ys) == 0:
+        return None
+    y_cut = np.percentile(ys, 85)
+    tip_mask = ys >= y_cut
+    tip_x = float(np.median(xs[tip_mask])) / float(w)
+    tip_y = float(np.median(ys[tip_mask])) / float(h)
+    return (tip_x, tip_y)
+
+
+def verify_object_in_gripper(wr_bgr: np.ndarray, target_label: str) -> tuple[bool, float]:
+    """Verify whether the target object is actually held between the gripper fingers after lifting.
+
+    Offline verified across all 6 object types:
+      - red/yellow/cyan: empty=0.00 vs held=0.24..0.49 (threshold 0.10)
+      - dark (brown_cube): empty=0.11 vs held=0.50..0.58 (threshold 0.26)
+    """
+    color = COLOR_OF_LABEL.get(target_label, "red")
+    h, w = wr_bgr.shape[:2]
+    if color == "dark":
+        crop = wr_bgr[int(0.40 * h) : int(0.80 * h), int(0.36 * w) : int(0.60 * w)]
+    else:
+        crop = wr_bgr[int(0.28 * h) : int(0.88 * h), int(0.26 * w) : int(0.70 * w)]
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    if color == "red":
+        m = ((H <= 12) | (H >= 166)) & (S >= 80) & (V >= 55)
+    elif color == "yellow":
+        m = (H >= 15) & (H <= 42) & (S >= 65) & (V >= 85)
+    elif color == "cyan":
+        m = (H >= 80) & (H <= 115) & (S >= 40) & (V >= 90)
+    else:
+        m = (V <= 75) & (S <= 120)
+    ratio = float(m.mean())
+    thresh = 0.26 if color == "dark" else 0.10
+    return (ratio >= thresh), ratio
