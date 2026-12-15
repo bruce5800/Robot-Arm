@@ -54,7 +54,9 @@ def find_wrist_start_idx(ep: dict, pre_pad: int = 2) -> int:
     return max(0, int(vis[0]) - int(pre_pad))
 
 
-def compute_wrist_stats(train_episodes: list[dict], pre_pad: int = 2) -> tuple[dict, list[float]]:
+def compute_wrist_stats(
+    train_episodes: list[dict], pre_pad: int = 2, chunk_size: int = 30, action_mode: str = "absolute"
+) -> tuple[dict, list[float]]:
     all_states, all_actions, all_envs, first_seen_poses = [], [], [], []
     for ep in train_episodes:
         env = ep["env_features_raw"]
@@ -62,9 +64,20 @@ def compute_wrist_stats(train_episodes: list[dict], pre_pad: int = 2) -> tuple[d
         if len(vis) > 0:
             first_seen_poses.append(ep["states_ticks"][int(vis[0])])
         s0 = find_wrist_start_idx(ep, pre_pad=pre_pad)
-        all_states.append(ep["states_ticks"][s0:])
-        all_actions.append(ep["actions_ticks"][s0:])
+        st_ep = ep["states_ticks"]
+        ac_ep = ep["actions_ticks"]
+        all_states.append(st_ep[s0:])
         all_envs.append(env[s0:, 6:26])
+        if action_mode == "delta":
+            n = len(ac_ep)
+            deltas = []
+            for t in range(s0, n, 2):
+                end_t = min(t + chunk_size, n)
+                deltas.append(ac_ep[t:end_t] - st_ep[t][None, :])
+            if deltas:
+                all_actions.append(np.concatenate(deltas, axis=0))
+        else:
+            all_actions.append(ac_ep[s0:])
 
     st = np.concatenate(all_states, axis=0)
     ac = np.concatenate(all_actions, axis=0)
@@ -97,6 +110,7 @@ class WristOnlyACTDataset:
         stride_multi: int = 2,
         stride_red: int = 3,
         is_val: bool = False,
+        action_mode: str = "absolute",
     ):
         import torch
 
@@ -106,6 +120,7 @@ class WristOnlyACTDataset:
         self.stride_multi = 1 if is_val else max(1, int(stride_multi))
         self.stride_red = 1 if is_val else max(1, int(stride_red))
         self.is_val = is_val
+        self.action_mode = action_mode
         self.state_mean = np.asarray(stats["state"]["mean"], dtype=np.float32)
         self.state_std = np.asarray(stats["state"]["std"], dtype=np.float32)
         self.action_mean = np.asarray(stats["action"]["mean"], dtype=np.float32)
@@ -179,9 +194,11 @@ class WristOnlyACTDataset:
         is_pad = np.zeros((self.chunk_size,), dtype=bool)
         if valid_len < self.chunk_size:
             is_pad[valid_len:] = True
-        chunk_norm = (chunk_raw - self.action_mean) / self.action_std
+        target_raw = (chunk_raw - state_raw[None, :]) if self.action_mode == "delta" else chunk_raw
+        chunk_norm = (target_raw - self.action_mean) / self.action_std
 
         wr_u8 = self._decode_wrist_rgb_chw_uint8(ep["wrist_jpegs"][t], env_row26, color_aug=not self.is_val)
+        is_approach = 1.0 if (env_row26[11] > 0.5 and float(state_raw[5]) > 2120.0) else 0.0
 
         return {
             "observation.state": torch.from_numpy(state_norm),
@@ -192,11 +209,35 @@ class WristOnlyACTDataset:
             "action_is_pad": torch.from_numpy(is_pad),
             "wr_u8": torch.from_numpy(wr_u8),
             "is_multi": 1 if ep.get("source_group") == "multi_object" else 0,
+            "is_approach": torch.tensor(is_approach, dtype=torch.float32),
         }
 
 
-def prepare_gpu_batch(batch: dict, device: str, augment: bool, imagenet_mean, imagenet_std) -> dict:
+def prepare_gpu_batch(
+    batch: dict,
+    device: str,
+    augment: bool,
+    imagenet_mean,
+    imagenet_std,
+    approach_state_noise: float = 0.0,
+    approach_state_dropout: float = 0.0,
+) -> dict:
     import torch
+
+    state_t = batch["observation.state"].to(device, non_blocking=True)
+    if augment and (approach_state_noise > 0.0 or approach_state_dropout > 0.0):
+        # Break absolute joint-angle memorization shortcut ONLY during wrist-visible approach phase;
+        # keep gripper (joint 5) and carry/place phase clean so tray placement stays accurate.
+        app_mask = (batch["is_approach"].to(device, non_blocking=True) > 0.5).unsqueeze(1)  # (B, 1)
+        if approach_state_noise > 0.0:
+            noise = torch.randn_like(state_t) * approach_state_noise
+            noise[:, 5] = 0.0
+            state_t = torch.where(app_mask, state_t + noise, state_t)
+        if approach_state_dropout > 0.0:
+            drop_mask = (torch.rand((state_t.shape[0], 1), device=device) < approach_state_dropout) & app_mask
+            arm_zero = state_t.clone()
+            arm_zero[:, :5] = 0.0
+            state_t = torch.where(drop_mask, arm_zero, state_t)
 
     env_t = batch["observation.environment_state"].to(device, non_blocking=True)
     if augment:
@@ -212,7 +253,7 @@ def prepare_gpu_batch(batch: dict, device: str, augment: bool, imagenet_mean, im
     imgs = (imgs - imagenet_mean) / imagenet_std
 
     return {
-        "observation.state": batch["observation.state"].to(device, non_blocking=True),
+        "observation.state": state_t,
         "observation.environment_state": env_t,
         "observation.images.wrist": imgs,
         "action": batch["action"].to(device, non_blocking=True),
@@ -254,7 +295,9 @@ def build_v5_wrist_policy(chunk_size: int, image_hw: tuple[int, int], lr: float,
     return policy.to(device)
 
 
-def evaluate_validation(policy, val_loader, stats: dict, device: str, imagenet_mean, imagenet_std) -> dict:
+def evaluate_validation(
+    policy, val_loader, stats: dict, device: str, imagenet_mean, imagenet_std, action_mode: str = "absolute"
+) -> dict:
     import torch
 
     policy.eval()
@@ -273,7 +316,10 @@ def evaluate_validation(policy, val_loader, stats: dict, device: str, imagenet_m
             pred_chunk_norm = policy.predict_action_chunk(infer_in).detach().cpu().numpy()
             pred_norms.append(pred_chunk_norm)
             target_norms.append(batch["action"].numpy())
-            pred_ticks_all.append(pred_chunk_norm * action_std + action_mean)
+            pred_raw = pred_chunk_norm * action_std + action_mean
+            if action_mode == "delta":
+                pred_raw = batch["state_raw_ticks"].numpy()[:, None, :] + pred_raw
+            pred_ticks_all.append(pred_raw)
             target_ticks_all.append(batch["action_raw_ticks"].numpy())
             multi_flags.append(batch["is_multi"].numpy())
 
@@ -319,6 +365,9 @@ def main():
     parser.add_argument("--stride-red", type=int, default=3)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--lr-backbone", type=float, default=2e-5)
+    parser.add_argument("--action-mode", choices=("absolute", "delta"), default="absolute")
+    parser.add_argument("--approach-state-noise", type=float, default=0.0)
+    parser.add_argument("--approach-state-dropout", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -340,7 +389,9 @@ def main():
     with open(args.dataset_dir / "val_episodes.pkl", "rb") as f:
         val_eps = pickle.load(f)
 
-    stats, first_seen_pose_med = compute_wrist_stats(train_eps, pre_pad=args.pre_pad)
+    stats, first_seen_pose_med = compute_wrist_stats(
+        train_eps, pre_pad=args.pre_pad, chunk_size=args.chunk_size, action_mode=args.action_mode
+    )
 
     train_ds = WristOnlyACTDataset(
         train_eps,
@@ -350,6 +401,7 @@ def main():
         stride_multi=args.stride_multi,
         stride_red=args.stride_red,
         is_val=False,
+        action_mode=args.action_mode,
     )
     val_ds = WristOnlyACTDataset(
         val_eps,
@@ -357,9 +409,11 @@ def main():
         chunk_size=args.chunk_size,
         pre_pad=args.pre_pad,
         is_val=True,
+        action_mode=args.action_mode,
     )
     print(
-        f"Wrist-Only ACT v5: train={len(train_eps)} eps ({len(train_ds)} samples/epoch), "
+        f"Wrist-Only ACT v5 ({args.action_mode}, state_noise={args.approach_state_noise}, state_drop={args.approach_state_dropout}): "
+        f"train={len(train_eps)} eps ({len(train_ds)} samples/epoch), "
         f"val={len(val_eps)} eps ({len(val_ds)} samples), device={device}",
         flush=True,
     )
@@ -399,6 +453,9 @@ def main():
 
     meta = {
         "version": "act_v5_wrist_only",
+        "action_mode": args.action_mode,
+        "approach_state_noise": args.approach_state_noise,
+        "approach_state_dropout": args.approach_state_dropout,
         "env_state_dim": ENV_STATE_V5_WRIST_DIM,
         "chunk_size": args.chunk_size,
         "image_hw": list(image_hw),
@@ -422,7 +479,15 @@ def main():
         policy.train()
         losses, l1s, klds = [], [], []
         for batch in train_loader:
-            gpu_batch = prepare_gpu_batch(batch, device, augment=True, imagenet_mean=imagenet_mean, imagenet_std=imagenet_std)
+            gpu_batch = prepare_gpu_batch(
+                batch,
+                device,
+                augment=True,
+                imagenet_mean=imagenet_mean,
+                imagenet_std=imagenet_std,
+                approach_state_noise=args.approach_state_noise,
+                approach_state_dropout=args.approach_state_dropout,
+            )
             optimizer.zero_grad(set_to_none=True)
             loss, out_dict = policy.forward(gpu_batch)
             loss.backward()
@@ -436,7 +501,9 @@ def main():
                     klds.append(float(out_dict["kld_loss"]))
         scheduler.step()
 
-        val_metrics = evaluate_validation(policy, val_loader, stats, device, imagenet_mean, imagenet_std)
+        val_metrics = evaluate_validation(
+            policy, val_loader, stats, device, imagenet_mean, imagenet_std, action_mode=args.action_mode
+        )
         ep_sec = time.time() - ep_t0
         row = {
             "epoch": epoch,

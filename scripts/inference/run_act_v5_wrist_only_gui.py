@@ -59,7 +59,8 @@ CANONICAL_SHAPE_HINT = {
 }
 
 DEFAULT_HOME_TICKS = [2121, 2184, 1980, 2116, 2033, 2022]
-DEFAULT_SCAN_POSE_TICKS = [2125, 1965, 2735, 2325, 2037, 2022]
+# Centered downward-looking overhead scan pose from training approach distribution
+DEFAULT_SCAN_POSE_TICKS = [2100, 2120, 2930, 2580, 2045, 2260]
 
 
 def setup_offline_cache():
@@ -295,6 +296,11 @@ class WristOnlyActiveSearchRunner:
     SCAN_SWEEP_STEP = 14  # Smooth ~24 deg/s pan so camera has zero motion blur
     SCAN_BASE_MIN = 1820
     SCAN_BASE_MAX = 2400
+    # Empirically measured handover sweet spot from 110 training episodes at scan height
+    IBVS_TARGET_CX = 0.42
+    IBVS_TARGET_CY = 0.60
+    IBVS_TOL_X = 0.07
+    IBVS_TOL_Y = 0.09
     MAX_ARM_STEP_TICKS = 95
     MAX_ARM_LEAD_TICKS = 360
     TEMP_STOP_C = 63
@@ -328,6 +334,10 @@ class WristOnlyActiveSearchRunner:
         self._scan_sweeps_done = 0
         self._scan_lock_streak = 0
         self._scan_target_base = 2125
+        self.scan_pitch_offset = 0  # +ticks looks further down, -ticks looks higher
+        self._center_start_time = 0.0
+        self._center_ok_streak = 0
+        self._center_miss_streak = 0
         self._rescan_count = 0
         self._early_miss_streak = 0
 
@@ -415,7 +425,8 @@ class WristOnlyActiveSearchRunner:
         return self._clamp_pose(DEFAULT_HOME_TICKS)
 
     def _scan_target(self, base_override: int | None = None) -> list[int]:
-        pose = list(self.meta.get("scan_handover_pose_ticks") or DEFAULT_SCAN_POSE_TICKS)
+        pose = list(DEFAULT_SCAN_POSE_TICKS)
+        pose[3] = int(pose[3] + self.scan_pitch_offset)
         if base_override is not None:
             pose[0] = base_override
         return self._clamp_pose(pose)
@@ -484,7 +495,7 @@ class WristOnlyActiveSearchRunner:
         self.status_note = f"主动搜索中：寻找 {OBJECT_LABELS_ZH.get(self.target_label, self.target_label)}..."
 
     def pause(self):
-        if self.state in ("running", "scanning", "homing", "goto_scan"):
+        if self.state in ("running", "scanning", "centering", "homing", "goto_scan"):
             self.state = "paused"
             self.status_note = "已暂停（保持力矩）"
 
@@ -562,6 +573,8 @@ class WristOnlyActiveSearchRunner:
         a_mean = np.asarray(self.stats["action"]["mean"], dtype=np.float32)
         a_std = np.asarray(self.stats["action"]["std"], dtype=np.float32)
         pred_ticks = pred_norm * a_std + a_mean
+        if self.meta.get("action_mode") == "delta":
+            pred_ticks = s_arr[None, :] + pred_ticks
         self.infer_ms = (time.perf_counter() - t0) * 1000.0
         return pred_ticks, bool(dbg["wr_visible"])
 
@@ -593,7 +606,7 @@ class WristOnlyActiveSearchRunner:
             target_vec[5] += self.gripper_extra_squeeze
         return [int(round(x)) for x in target_vec], wr_visible
 
-    def _safe_write(self, desired: list[int], s_pos: list[int]):
+    def _safe_write(self, desired: list[int], s_pos: list[int], speed: int = 1100, acc: int = 65):
         safe = []
         for idx, (j, d, s) in enumerate(zip(self.robot_cfg["joints"], desired, s_pos)):
             lo, hi = j["student_range"]
@@ -603,9 +616,10 @@ class WristOnlyActiveSearchRunner:
                 v = prev + step_d
                 v = max(s - self.MAX_ARM_LEAD_TICKS, min(s + self.MAX_ARM_LEAD_TICKS, v))
             else:
-                v = d
+                step_d = max(-180, min(180, d - prev))
+                v = prev + step_d
             safe.append(int(max(lo, min(hi, v))))
-        self.student.sync_write_pos(safe)
+        self.student.sync_write_goals(safe, speed=speed, acc=acc)
         self.cmd_pos = safe
 
     def _step_active_search(self, s_pos: list[int], frame: dict):
@@ -627,20 +641,18 @@ class WristOnlyActiveSearchRunner:
         objs = detect_objects(wr_320, is_workspace=False)
         match = pick_object_by_label(objs, self.target_label)
 
-        if match is not None and 0.16 <= match["cx"] <= 0.88 and 0.12 <= match["cy"] <= 0.96:
+        if match is not None and 0.08 <= match["cx"] <= 0.92 and 0.08 <= match["cy"] <= 0.96:
             self.detected_wr_xy = (match["cx"], match["cy"])
             self._scan_lock_streak += 1
-            # Slow down / hold while confirming lock
-            if self._scan_lock_streak >= 3:
-                # Handover seamlessly to Phase 2: Wrist-Only ACT!
-                self.tracker = WristOnlyTracker(self.target_label, init_wr_xy=(match["cx"], match["cy"]))
-                self._reset_policy_state()
-                self._run_start_time = time.monotonic()
-                self.state = "running"
-                self.status_note = f"已锁定 {OBJECT_LABELS_ZH.get(self.target_label, self.target_label)}，纯腕部 ACT 接管抓取！"
+            if self._scan_lock_streak >= 2:
+                # Transition to Phase 1b: IBVS Visual Servoing Centering before handing over to ACT!
+                self._center_start_time = time.monotonic()
+                self._center_ok_streak = 0
+                self._center_miss_streak = 0
+                self.state = "centering"
+                self.status_note = f"发现 {OBJECT_LABELS_ZH.get(self.target_label, self.target_label)}，视觉伺服自动居中对准中..."
                 return
-            # Hold current pose during lock confirmation
-            self._safe_write(list(self.cmd_pos or s_pos), s_pos)
+            self._safe_write(list(self.cmd_pos or s_pos), s_pos, speed=700, acc=40)
             return
         else:
             self._scan_lock_streak = 0
@@ -665,7 +677,79 @@ class WristOnlyActiveSearchRunner:
 
         target = self._scan_target(base_override=next_base)
         nxt, _ = self._move_toward(target, self.SCAN_APPROACH_STEP)
-        self._safe_write(nxt, s_pos)
+        self._safe_write(nxt, s_pos, speed=700, acc=40)
+
+    def _step_ibvs_centering(self, s_pos: list[int], frame: dict):
+        """Phase 1b: Proportional visual servoing to center target onto training sweet spot (0.42, 0.60).
+
+        Empirical Jacobian from 110 episodes:
+          d_cx / d_base < 0  ->  ex = cx - target_cx  ->  d_base  = +K_x * ex
+          d_cy / d_pitch < 0 ->  ey = cy - target_cy  ->  d_pitch = +K_y * ey
+        """
+        th, tw = self.meta["image_hw"]
+        wr_raw = cv2.imdecode(np.frombuffer(frame["bytes"], dtype=np.uint8), cv2.IMREAD_COLOR)
+        wr_320 = cv2.resize(wr_raw, (tw, th), interpolation=cv2.INTER_AREA)
+        objs = detect_objects(wr_320, is_workspace=False)
+        match = pick_object_by_label(objs, self.target_label)
+
+        cur = list(self.cmd_pos or s_pos)
+        if match is None:
+            self._center_miss_streak += 1
+            self._center_ok_streak = 0
+            if self._center_miss_streak >= 12:
+                self._scan_phase = "move_to_scan"
+                self._scan_target_base = int(cur[0])
+                self._scan_sweeps_done = 0
+                self._scan_lock_streak = 0
+                self.state = "scanning"
+                self.status_note = "居中过程中目标短暂丢失，重新扫描..."
+                return
+            self._safe_write(cur, s_pos, speed=700, acc=40)
+            return
+
+        self._center_miss_streak = 0
+        cx, cy = float(match["cx"]), float(match["cy"])
+        self.detected_wr_xy = (cx, cy)
+        ex = cx - self.IBVS_TARGET_CX
+        ey = cy - self.IBVS_TARGET_CY
+
+        elapsed = time.monotonic() - self._center_start_time
+        in_sweet_spot = (abs(ex) <= self.IBVS_TOL_X) and (abs(ey) <= self.IBVS_TOL_Y)
+        if in_sweet_spot:
+            self._center_ok_streak += 1
+        else:
+            self._center_ok_streak = 0
+
+        # Handover once locked steadily in sweet spot (4 frames = 0.2s) or after 3.5s if close enough
+        if self._center_ok_streak >= 4 or (elapsed >= 3.5 and abs(ex) <= 0.14 and abs(ey) <= 0.16):
+            self.tracker = WristOnlyTracker(self.target_label, init_wr_xy=(cx, cy))
+            self._reset_policy_state()
+            self._run_start_time = time.monotonic()
+            self.state = "running"
+            self.status_note = f"已居中锁定 ({cx:.2f},{cy:.2f})，纯腕部 ACT 接管抓取！"
+            return
+
+        if elapsed >= 6.0:
+            # Timeout fallback: hand over anyway if visible
+            self.tracker = WristOnlyTracker(self.target_label, init_wr_xy=(cx, cy))
+            self._reset_policy_state()
+            self._run_start_time = time.monotonic()
+            self.state = "running"
+            self.status_note = f"居中超时，直接移交纯腕部 ACT ({cx:.2f},{cy:.2f})..."
+            return
+
+        # Damped proportional visual servoing steps (guaranteed negative feedback)
+        d_base = int(np.clip(round(ex * 110.0), -14, 14))
+        d_pitch = int(np.clip(round(ey * 85.0), -12, 12))
+        d_elbow = int(np.clip(round(ey * 35.0), -6, 6))
+
+        nxt = list(cur)
+        nxt[0] = int(np.clip(cur[0] + d_base, self.SCAN_BASE_MIN - 100, self.SCAN_BASE_MAX + 100))
+        nxt[2] = int(np.clip(cur[2] + d_elbow, 2760, 3100))
+        nxt[3] = int(np.clip(cur[3] + d_pitch, 2360, 2780))
+        nxt[5] = 2260  # keep gripper open and ready
+        self._safe_write(nxt, s_pos, speed=700, acc=40)
+        self.status_note = f"视觉伺服居中中: dx={ex:+.2f}, dy={ey:+.2f}"
 
     def tick(self):
         if not self.connected:
@@ -712,6 +796,8 @@ class WristOnlyActiveSearchRunner:
                 self.status_note = "已到达俯视扫描位（可直接点选画面物体或开始搜索）"
         elif self.state == "scanning":
             self._step_active_search(s_pos, frame)
+        elif self.state == "centering":
+            self._step_ibvs_centering(s_pos, frame)
         elif self.state == "running":
             self.run_elapsed_s = now - self._run_start_time
             if self.run_elapsed_s >= self.max_run_seconds:
@@ -849,19 +935,19 @@ class WristOnlyApp:
         btn_grid.pack(fill=tk.X, pady=(0, 8))
         self.obj_buttons: dict[str, tk.Button] = {}
         obj_order = [
-            ("red_cube", "红色小方块", "#dc2626"),
-            ("red_cylinder", "红色圆柱", "#ef4444"),
-            ("yellow_cube", "黄色小方块", "#d97706"),
-            ("brown_cube", "棕色小方块", "#57534e"),
-            ("blue_cube", "浅蓝大方块", "#0284c7"),
-            ("blue_bar", "浅蓝长方体", "#0369a1"),
+            ("red_cube", "🔴 红色小方块", "#dc2626"),
+            ("red_cylinder", "🔴 红色圆柱", "#ef4444"),
+            ("yellow_cube", "🟡 黄色小方块", "#d97706"),
+            ("brown_cube", "🟤 棕色小方块", "#57534e"),
+            ("blue_cube", "🔵 浅蓝大方块", "#0284c7"),
+            ("blue_bar", "🟦 浅蓝长方体", "#0369a1"),
         ]
         for idx, (lbl, text, color) in enumerate(obj_order):
             b = tk.Button(
                 btn_grid,
                 text=text,
                 bg=color,
-                fg="#ffffff",
+                fg="#111827",
                 font=("PingFang SC", 11, "bold"),
                 relief=tk.FLAT,
                 pady=6,
@@ -883,7 +969,7 @@ class WristOnlyApp:
             cmd_row,
             text="执行指令",
             bg="#2563eb",
-            fg="#ffffff",
+            fg="#111827",
             font=("PingFang SC", 10, "bold"),
             relief=tk.FLAT,
             padx=8,
@@ -911,7 +997,7 @@ class WristOnlyApp:
             row2,
             text="直达俯视扫描位",
             bg="#0ea5e9",
-            fg="#ffffff",
+            fg="#111827",
             font=("PingFang SC", 11, "bold"),
             relief=tk.FLAT,
             pady=6,
@@ -921,7 +1007,7 @@ class WristOnlyApp:
             row2,
             text="回 Home 姿态",
             bg="#4b5563",
-            fg="#ffffff",
+            fg="#111827",
             font=("PingFang SC", 11, "bold"),
             relief=tk.FLAT,
             pady=6,
@@ -929,7 +1015,7 @@ class WristOnlyApp:
         ).pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(4, 0))
 
         row3 = tk.Frame(right, bg="#1f2937")
-        row3.pack(fill=tk.X, pady=(0, 10))
+        row3.pack(fill=tk.X, pady=(0, 8))
         tk.Button(
             row3,
             text="暂停保持 (Esc)",
@@ -944,12 +1030,29 @@ class WristOnlyApp:
             row3,
             text="安全卸力（请托住臂）",
             bg="#dc2626",
-            fg="#ffffff",
+            fg="#b91c1c",
             font=("PingFang SC", 11, "bold"),
             relief=tk.FLAT,
             pady=6,
             command=self._confirm_relax,
         ).pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(4, 0))
+
+        pitch_row = tk.Frame(right, bg="#1f2937")
+        pitch_row.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(pitch_row, text="俯视微调(+更低头):", fg="#d1d5db", bg="#1f2937", font=("PingFang SC", 10)).pack(side=tk.LEFT)
+        self.pitch_var = tk.IntVar(value=0)
+        tk.Scale(
+            pitch_row,
+            from_=-200,
+            to=300,
+            orient=tk.HORIZONTAL,
+            variable=self.pitch_var,
+            bg="#1f2937",
+            fg="#f9fafb",
+            highlightthickness=0,
+            length=180,
+            command=lambda v: setattr(self.runner, "scan_pitch_offset", int(float(v))),
+        ).pack(side=tk.RIGHT, fill=tk.X, expand=True)
 
         # 3. Telemetry & Status
         tk.Label(right, text="3. 实时状态", fg="#f3f4f6", bg="#1f2937", font=("PingFang SC", 12, "bold")).pack(
@@ -1092,6 +1195,7 @@ class WristOnlyApp:
             "homing": ("回 Home 中...", "#fbbf24"),
             "goto_scan": ("前往俯视位...", "#38bdf8"),
             "scanning": ("主动搜索中...", "#f59e0b"),
+            "centering": ("视觉伺服居中中...", "#38bdf8"),
             "running": (f"纯腕部 ACT 运行中 ({r.run_elapsed_s:.1f}s)", "#34d399"),
             "paused": ("已暂停（保持力矩）", "#fbbf24"),
         }
@@ -1122,6 +1226,11 @@ class WristOnlyApp:
                     col = (0, 255, 0) if is_sel else (255, 220, 80)
                     cv2.rectangle(bgr, (x, y), (x + bw, y + bh), col, 2 if is_sel else 1)
                     cv2.putText(bgr, o["label"], (x, max(14, y - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1, cv2.LINE_AA)
+                if r.state in ("scanning", "centering", "goto_scan"):
+                    sx, sy = int(r.IBVS_TARGET_CX * w), int(r.IBVS_TARGET_CY * h)
+                    rx, ry = int(r.IBVS_TOL_X * w), int(r.IBVS_TOL_Y * h)
+                    cv2.rectangle(bgr, (sx - rx, sy - ry), (sx + rx, sy + ry), (255, 255, 0), 1)
+                    cv2.drawMarker(bgr, (sx, sy), (255, 255, 0), cv2.MARKER_TILTED_CROSS, 14, 1)
                 if r.detected_wr_xy is not None:
                     px, py = int(r.detected_wr_xy[0] * w), int(r.detected_wr_xy[1] * h)
                     cv2.circle(bgr, (px, py), 24, (0, 255, 0), 3)
