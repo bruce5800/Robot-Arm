@@ -43,6 +43,7 @@ from multi_object_tracker import (
     detect_tray_in_workspace,
     detect_tray_in_wrist,
     draw_visual_prompt,
+    get_detector_backend_name,
     pick_object_by_label,
     pick_object_near_point,
     verify_object_in_gripper,
@@ -1990,9 +1991,10 @@ class UnifiedACTApp:
         self.lbl_note.configure(text=note, fg="#fca5a5" if r.error else "#fde68a")
 
         mode_short = "v5.2 免标定" if r.mode == MODE_V5 else "v4.5 双视角"
+        det_name = get_detector_backend_name()
         self.lbl_metrics.configure(
-            text=f"Mode: {mode_short} | Loop: {r.loop_hz:4.1f} Hz | Infer: {r.infer_ms:4.1f} ms\n"
-            f"Max Temp: {r.max_temp_c:2d} °C | Min Volt: {r.min_voltage_v:3.1f} V\n"
+            text=f"Mode: {mode_short} | Det: {det_name}\n"
+            f"Loop: {r.loop_hz:4.1f} Hz | ACT: {r.infer_ms:4.1f} ms | {r.max_temp_c:2d}°C {r.min_voltage_v:3.1f}V\n"
             f"Target: {OBJECT_LABELS_ZH.get(r.target_label, r.target_label)}"
         )
         if r.student_pos:

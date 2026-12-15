@@ -9,10 +9,96 @@ Supports 6 object types on the light-blue blanket:
 """
 from __future__ import annotations
 
+from pathlib import Path
+import threading
+
 import cv2
 import numpy as np
 
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_YOLO_WEIGHTS = ROOT / "runs" / "yolo_tabletop" / "weights" / "best.pt"
 ENV_STATE_V4_DIM = 26
+
+_YOLO_LOCK = threading.Lock()
+_YOLO_MODEL = None
+_YOLO_TRIED = False
+_YOLO_DEVICE = "cpu"
+
+
+def _get_yolo_model():
+    global _YOLO_MODEL, _YOLO_TRIED, _YOLO_DEVICE
+    if _YOLO_TRIED:
+        return _YOLO_MODEL
+    with _YOLO_LOCK:
+        if _YOLO_TRIED:
+            return _YOLO_MODEL
+        _YOLO_TRIED = True
+        if not DEFAULT_YOLO_WEIGHTS.exists():
+            return None
+        try:
+            import torch
+            from ultralytics import YOLO
+
+            _YOLO_DEVICE = "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
+            _YOLO_MODEL = YOLO(str(DEFAULT_YOLO_WEIGHTS))
+            return _YOLO_MODEL
+        except Exception:
+            _YOLO_MODEL = None
+            return None
+
+
+def get_detector_backend_name() -> str:
+    return f"YOLO11n ({_YOLO_DEVICE})" if _get_yolo_model() is not None else "HSV 规则"
+
+
+def _yolo_infer_all(bgr: np.ndarray, conf: float = 0.35) -> list[dict] | None:
+    model = _get_yolo_model()
+    if model is None:
+        return None
+    h, w = bgr.shape[:2]
+    with _YOLO_LOCK:
+        preds = model.predict(bgr, imgsz=480, conf=conf, iou=0.50, device=_YOLO_DEVICE, verbose=False)
+    if not preds:
+        return []
+    r = preds[0]
+    names = r.names
+    boxes = r.boxes
+    if boxes is None or len(boxes) == 0:
+        return []
+    xyxy = boxes.xyxy.detach().cpu().numpy()
+    cls_ids = boxes.cls.detach().cpu().numpy().astype(int)
+    confs = boxes.conf.detach().cpu().numpy()
+
+    out: list[dict] = []
+    for (x1, y1, x2, y2), cid, cf in zip(xyxy, cls_ids, confs):
+        label = str(names[int(cid)])
+        ix1, iy1 = max(0, int(round(x1))), max(0, int(round(y1)))
+        ix2, iy2 = min(w, int(round(x2))), min(h, int(round(y2)))
+        bw_px = max(1, ix2 - ix1)
+        bh_px = max(1, iy2 - iy1)
+        nx = (ix1 + bw_px * 0.5) / float(w)
+        ny = (iy1 + bh_px * 0.5) / float(h)
+        nbw = bw_px / float(w)
+        nbh = bh_px / float(h)
+        area_ratio = (bw_px * bh_px) / float(w * h)
+        lin_size = float(np.sqrt(area_ratio))
+        aspect = float(max(bw_px, bh_px) / max(1.0, min(bw_px, bh_px)))
+        out.append({
+            "label": label,
+            "label_zh": OBJECT_LABELS_ZH.get(label, "花纹托盘" if label == "tray" else label),
+            "color": COLOR_OF_LABEL.get(label, "tray"),
+            "cx": nx,
+            "cy": ny,
+            "bw": nbw,
+            "bh": nbh,
+            "lin_size": lin_size,
+            "area_ratio": area_ratio,
+            "aspect": aspect,
+            "circ": 0.90 if label == "red_cylinder" else 0.78,
+            "conf": float(cf),
+            "bbox_px": (ix1, iy1, bw_px, bh_px),
+        })
+    return out
 
 OBJECT_LABELS_ZH = {
     "red_cube": "红色小方块",
@@ -57,9 +143,23 @@ def build_workspace_roi(h: int, w: int, mask_fixed_plate: bool = True) -> np.nda
 
 
 def detect_objects(
-    bgr: np.ndarray, is_workspace: bool = True, color_filter: str | None = None, mask_fixed_plate: bool = True
+    bgr: np.ndarray,
+    is_workspace: bool = True,
+    color_filter: str | None = None,
+    mask_fixed_plate: bool = True,
+    use_yolo: bool = True,
 ) -> list[dict]:
-    """Detect all candidate tabletop objects in a BGR image (works at both 640x480 and 320x240)."""
+    """Detect all candidate tabletop objects in a BGR image (uses fine-tuned YOLO11n if available, else HSV rules)."""
+    if use_yolo:
+        yolo_all = _yolo_infer_all(bgr, conf=0.35)
+        if yolo_all is not None:
+            objs = [o for o in yolo_all if o["label"] != "tray"]
+            if color_filter is not None:
+                objs = [o for o in objs if o["color"] == color_filter]
+            # Sort by confidence descending so highest-confidence instance wins
+            objs.sort(key=lambda o: o.get("conf", 0.0), reverse=True)
+            return objs
+
     h, w = bgr.shape[:2]
     scale = (w * h) / float(640 * 480)
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
@@ -296,13 +396,17 @@ class TargetObjectTracker:
         }
 
 
-def detect_tray_in_wrist(bgr: np.ndarray) -> dict | None:
-    """Detect the turquoise patterned circular tray in a wrist-camera BGR frame.
+def detect_tray_in_wrist(bgr: np.ndarray, use_yolo: bool = True) -> dict | None:
+    """Detect the turquoise patterned circular tray in a wrist-camera BGR frame (YOLO11n primary, texture fallback)."""
+    if use_yolo:
+        yolo_all = _yolo_infer_all(bgr, conf=0.32)
+        if yolo_all is not None:
+            trays = [o for o in yolo_all if o["label"] == "tray"]
+            if trays:
+                trays.sort(key=lambda o: o.get("conf", 0.0) * o.get("area_ratio", 0.1), reverse=True)
+                return trays[0]
+            return None
 
-    Uses local Canny edge-density (ignoring black gripper fingers and solid-color held blocks)
-    combined with turquoise/teal color verification so solid blocks and the soft blanket
-    never trigger false positives.
-    """
     h, w = bgr.shape[:2]
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
@@ -352,12 +456,17 @@ def detect_tray_in_wrist(bgr: np.ndarray) -> dict | None:
     return best
 
 
-def detect_tray_in_workspace(bgr: np.ndarray) -> dict | None:
-    """Detect the movable turquoise patterned tray anywhere on the tabletop in an uncalibrated workspace view.
+def detect_tray_in_workspace(bgr: np.ndarray, use_yolo: bool = True) -> dict | None:
+    """Detect the movable turquoise patterned tray anywhere on the tabletop (YOLO11n primary, texture fallback)."""
+    if use_yolo:
+        yolo_all = _yolo_infer_all(bgr, conf=0.32)
+        if yolo_all is not None:
+            trays = [o for o in yolo_all if o["label"] == "tray"]
+            if trays:
+                trays.sort(key=lambda o: o.get("conf", 0.0) * o.get("area_ratio", 0.1), reverse=True)
+                return trays[0]
+            return None
 
-    Requires pixel-wise conjunction of dense ornate edges AND turquoise color BEFORE connected-components
-    so cables, blocks, and tabletop edges can never merge into the tray bounding box.
-    """
     h, w = bgr.shape[:2]
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     H, S, V = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
