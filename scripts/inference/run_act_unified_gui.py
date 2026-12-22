@@ -88,6 +88,8 @@ def parse_command_to_label(text: str) -> str | None:
     t = text.strip().lower()
     if not t:
         return None
+    if any(k in t for k in ("盘", "托盘", "tray", "plate")):
+        return "tray"
     if any(k in t for k in ("黄", "yellow")):
         return "yellow_cube"
     if any(k in t for k in ("棕", "黑", "褐", "brown", "black", "dark")):
@@ -105,6 +107,21 @@ def parse_command_to_label(text: str) -> str | None:
     if any(k in t for k in ("长", "条", "bar")):
         return "blue_bar"
     return None
+
+
+def parse_command_to_pick_place(text: str) -> tuple[str | None, str | None]:
+    """Parse commands like '把黄方块叠在蓝方块上' or 'stack yellow cube on blue cube' -> (pick, place)."""
+    t = text.strip()
+    for sep in ("叠在", "放到", "放在", "放进", "堆在", "落到", " on ", " onto ", " into ", " in "):
+        if sep in t.lower():
+            idx = t.lower().find(sep)
+            left, right = t[:idx], t[idx + len(sep) :]
+            p = parse_command_to_label(left)
+            d = parse_command_to_label(right)
+            if p is not None and p != "tray":
+                return p, (d if d is not None else "tray")
+    p = parse_command_to_label(t)
+    return (p if p != "tray" else None), None
 
 
 def resolve_flexible_camera_config(cam_cfg_path: Path) -> dict:
@@ -377,6 +394,10 @@ class UnifiedACTRunner:
         self.latest_ws_frame: dict | None = None
 
         self.target_label: str = "yellow_cube"
+        self.place_target_label: str = "tray"  # "tray" OR any of the 6 object labels for block stacking!
+        self.stack_height_offset: int = 0      # +ticks lowers release height slightly, -ticks raises it
+        self._place_substage: str = "high_align"  # high_align | mid_refine (for precision stacking)
+        self._place_aligned_pose: list[int] | None = None
         self.v5_tracker: WristOnlyTracker | None = None
         self.v4_tracker: TargetObjectTracker | None = None
         self.detected_wr_xy: tuple[float, float] | None = None
@@ -837,6 +858,39 @@ class UnifiedACTRunner:
             target_vec[5] += self.gripper_extra_squeeze
         return [int(round(x)) for x in target_vec], extra_flag
 
+    def set_place_target_label(self, label: str):
+        self.place_target_label = label
+        dest_zh = "花纹托盘" if label == "tray" else OBJECT_LABELS_ZH.get(label, label)
+        self.status_note = f"放置目标已设：{dest_zh}"
+
+    def _place_target_zh(self) -> str:
+        return "花纹托盘" if self.place_target_label == "tray" else OBJECT_LABELS_ZH.get(self.place_target_label, self.place_target_label)
+
+    def _detect_place_target_in_wrist(self, wr_320: np.ndarray) -> dict | None:
+        if self.place_target_label == "tray":
+            return detect_tray_in_wrist(wr_320)
+        objs = detect_objects(wr_320, is_workspace=False)
+        # Filter out the held object sitting right between the closed fingers at bottom-center!
+        table_objs = [
+            o for o in objs
+            if not (o["cy"] > 0.70 and 0.28 <= o["cx"] <= 0.70 and o["label"] == self.target_label)
+        ]
+        exact = [o for o in table_objs if o["label"] == self.place_target_label]
+        if exact:
+            exact.sort(key=lambda o: o.get("conf", 0.5), reverse=True)
+            return exact[0]
+        return None
+
+    def _detect_place_target_in_workspace(self, ws_320: np.ndarray) -> dict | None:
+        if self.place_target_label == "tray":
+            return detect_tray_in_workspace(ws_320)
+        objs = detect_objects(ws_320, is_workspace=True, mask_fixed_plate=False)
+        exact = [o for o in objs if o["label"] == self.place_target_label]
+        if exact:
+            exact.sort(key=lambda o: o.get("conf", 0.5), reverse=True)
+            return exact[0]
+        return None
+
     def _ws_coarse_pan_error(self, for_tray: bool) -> tuple[float | None, str]:
         ws_frame = self.latest_ws_frame
         if not self.use_ws_coarse_guide or ws_frame is None:
@@ -850,10 +904,10 @@ class UnifiedACTRunner:
             return None, "no_arm"
 
         if for_tray:
-            tray = detect_tray_in_workspace(ws_320)
-            if tray is None:
-                return None, "no_tray"
-            target_x = float(tray["cx"])
+            dest = self._detect_place_target_in_workspace(ws_320)
+            if dest is None:
+                return None, "no_dest"
+            target_x = float(dest["cx"])
         else:
             objs = detect_objects(ws_320, is_workspace=True, mask_fixed_plate=False)
             match = None
@@ -1076,16 +1130,19 @@ class UnifiedACTRunner:
         th, tw = self.v5_meta["image_hw"]
         wr_raw = cv2.imdecode(np.frombuffer(frame["bytes"], dtype=np.uint8), cv2.IMREAD_COLOR)
         wr_320 = cv2.resize(wr_raw, (tw, th), interpolation=cv2.INTER_AREA)
-        tray = detect_tray_in_wrist(wr_320)
-        if tray is not None:
-            self.detected_tray_xy = (tray["cx"], tray["cy"])
+        dest = self._detect_place_target_in_wrist(wr_320)
+        dest_zh = self._place_target_zh()
+        if dest is not None:
+            self.detected_tray_xy = (dest["cx"], dest["cy"])
             self._tray_lock_streak += 1
             if self._tray_lock_streak >= 3:
                 self._tray_center_start_time = time.monotonic()
                 self._tray_center_ok_streak = 0
                 self._tray_center_miss_streak = 0
+                self._place_substage = "high_align"
+                self._place_aligned_pose = None
                 self.state = "tray_centering"
-                self.status_note = "发现托盘！持物视觉伺服居中对准中..."
+                self.status_note = f"发现 {dest_zh}！持物视觉伺服精细居中对准中..."
                 return
             hold = list(cur)
             hold[5] = self._hold_grip_ticks
@@ -1168,96 +1225,176 @@ class UnifiedACTRunner:
         th, tw = self.v5_meta["image_hw"]
         wr_raw = cv2.imdecode(np.frombuffer(frame["bytes"], dtype=np.uint8), cv2.IMREAD_COLOR)
         wr_320 = cv2.resize(wr_raw, (tw, th), interpolation=cv2.INTER_AREA)
-        tray = detect_tray_in_wrist(wr_320)
+        is_stack = self.place_target_label != "tray"
+        dest_zh = self._place_target_zh()
+        dest = self._detect_place_target_in_wrist(wr_320)
 
         cur = list(self.cmd_pos or s_pos)
-        if tray is None:
+        if dest is None:
             self._tray_center_miss_streak += 1
             self._tray_center_ok_streak = 0
+            # During close-up mid_refine stacking, the held block may start occluding the target block right underneath!
+            if is_stack and self._place_substage == "mid_refine" and self._tray_center_miss_streak >= 6:
+                self._tray_place_phase = "lower"
+                self._tray_place_base = int(round(cur[0]))
+                self._place_aligned_pose = list(cur)
+                self._tray_open_wait = 0
+                self.state = "tray_placing"
+                self.status_note = f"已贴近 {dest_zh} 正上方，保持对准开始轻放叠高高..."
+                return
             if self._tray_center_miss_streak >= 14:
                 self._tray_scan_phase = "sweep"
                 self._tray_scan_sweeps_done = 0
                 self._tray_lock_streak = 0
                 self.state = "tray_scanning"
-                self.status_note = "托盘短暂丢失，继续扫描..."
+                self.status_note = f"{dest_zh} 短暂丢失，继续扫描..."
                 return
             cur[5] = self._hold_grip_ticks
-            self._safe_write(cur, s_pos, speed=700, acc=40)
+            self._safe_write(cur, s_pos, speed=650, acc=35)
             return
 
         self._tray_center_miss_streak = 0
-        cx, cy = float(tray["cx"]), float(tray["cy"])
+        cx, cy = float(dest["cx"]), float(dest["cy"])
         self.detected_tray_xy = (cx, cy)
-        ex = cx - self.TRAY_TARGET_CX
-        ey = cy - self.TRAY_TARGET_CY
 
+        tgt_cx = self.IBVS_TARGET_CX if is_stack else self.TRAY_TARGET_CX
+        tgt_cy = 0.58 if is_stack else self.TRAY_TARGET_CY
+        ex = cx - tgt_cx
+        ey = cy - tgt_cy
         elapsed = time.monotonic() - self._tray_center_start_time
-        if abs(ex) <= self.TRAY_TOL_X and abs(ey) <= self.TRAY_TOL_Y:
-            self._tray_center_ok_streak += 1
-        else:
-            self._tray_center_ok_streak = 0
 
-        if self._tray_center_ok_streak >= 3 or (elapsed >= 3.5 and abs(ex) <= 0.18 and abs(ey) <= 0.20) or elapsed >= 6.0:
-            self._tray_place_phase = "lower"
-            self._tray_place_base = int(round(cur[0]))
-            self._tray_open_wait = 0
-            self.state = "tray_placing"
-            self.status_note = f"托盘已对准 ({cx:.2f},{cy:.2f})，平滑下降松爪放盘..."
+        if not is_stack:
+            # Fast single-stage centering for the large 15cm tray
+            if abs(ex) <= self.TRAY_TOL_X and abs(ey) <= self.TRAY_TOL_Y:
+                self._tray_center_ok_streak += 1
+            else:
+                self._tray_center_ok_streak = 0
+            if self._tray_center_ok_streak >= 3 or (elapsed >= 3.5 and abs(ex) <= 0.18 and abs(ey) <= 0.20) or elapsed >= 6.0:
+                self._tray_place_phase = "lower"
+                self._tray_place_base = int(round(cur[0]))
+                self._place_aligned_pose = list(cur)
+                self._tray_open_wait = 0
+                self.state = "tray_placing"
+                self.status_note = f"托盘已对准 ({cx:.2f},{cy:.2f})，平滑下降松爪放盘..."
+                return
+            d_base = int(np.clip(round(ex * 120.0), -16, 16))
+            d_pitch = int(np.clip(round(ey * 80.0), -12, 12))
+            d_elbow = int(np.clip(round(ey * 35.0), -6, 6))
+            nxt = list(cur)
+            nxt[0] = int(np.clip(cur[0] + d_base, self.TRAY_SCAN_BASE_MIN - 80, self.TRAY_SCAN_BASE_MAX + 80))
+            nxt[2] = int(np.clip(cur[2] + d_elbow, 2720, 3080))
+            nxt[3] = int(np.clip(cur[3] + d_pitch, 2360, 2760))
+            nxt[5] = self._hold_grip_ticks
+            self._safe_write(nxt, s_pos, speed=700, acc=40)
+            self.status_note = f"托盘居中对准中: dx={ex:+.2f}, dy={ey:+.2f}"
             return
 
-        d_base = int(np.clip(round(ex * 120.0), -16, 16))
-        d_pitch = int(np.clip(round(ey * 80.0), -12, 12))
-        d_elbow = int(np.clip(round(ey * 35.0), -6, 6))
-
-        nxt = list(cur)
-        nxt[0] = int(np.clip(cur[0] + d_base, self.TRAY_SCAN_BASE_MIN - 80, self.TRAY_SCAN_BASE_MAX + 80))
-        nxt[2] = int(np.clip(cur[2] + d_elbow, 2720, 3080))
-        nxt[3] = int(np.clip(cur[3] + d_pitch, 2360, 2760))
-        nxt[5] = self._hold_grip_ticks
-        self._safe_write(nxt, s_pos, speed=700, acc=40)
-        self.status_note = f"托盘居中对准中: dx={ex:+.2f}, dy={ey:+.2f}"
+        # Two-stage precision IBVS for block stacking (high_align -> mid_refine)
+        if self._place_substage == "high_align":
+            if abs(ex) <= 0.055 and abs(ey) <= 0.065:
+                self._tray_center_ok_streak += 1
+            else:
+                self._tray_center_ok_streak = 0
+            if self._tray_center_ok_streak >= 3 or elapsed >= 4.0:
+                self._place_substage = "mid_refine"
+                self._tray_center_start_time = time.monotonic()
+                self._tray_center_ok_streak = 0
+                self.status_note = f"高空粗对齐完成！下降至中低空对 {dest_zh} 精细居中..."
+                return
+            d_base = int(np.clip(round(ex * 105.0), -12, 12))
+            d_pitch = int(np.clip(round(ey * 75.0), -10, 10))
+            d_elbow = int(np.clip(round(ey * 30.0), -5, 5))
+            nxt = list(cur)
+            nxt[0] = int(np.clip(cur[0] + d_base, self.TRAY_SCAN_BASE_MIN - 80, self.TRAY_SCAN_BASE_MAX + 80))
+            nxt[2] = int(np.clip(cur[2] + d_elbow, 2720, 3080))
+            nxt[3] = int(np.clip(cur[3] + d_pitch, 2360, 2780))
+            nxt[5] = self._hold_grip_ticks
+            self._safe_write(nxt, s_pos, speed=620, acc=35)
+            self.status_note = f"叠放高空对齐 {dest_zh}: dx={ex:+.2f}, dy={ey:+.2f}"
+        else:
+            # mid_refine: gently lower shoulder toward ~2210 while fine-centering to +-0.038!
+            if abs(ex) <= 0.038 and abs(ey) <= 0.048 and abs(cur[1] - 2210) <= 35:
+                self._tray_center_ok_streak += 1
+            else:
+                self._tray_center_ok_streak = 0
+            if self._tray_center_ok_streak >= 4 or elapsed >= 4.5:
+                self._tray_place_phase = "lower"
+                self._tray_place_base = int(round(cur[0]))
+                self._place_aligned_pose = list(cur)
+                self._tray_open_wait = 0
+                self.state = "tray_placing"
+                self.status_note = f"精细对准 {dest_zh} ({cx:.2f},{cy:.2f})！开始轻放叠高高..."
+                return
+            d_base = int(np.clip(round(ex * 85.0), -9, 9))
+            d_pitch = int(np.clip(round(ey * 65.0), -8, 8))
+            d_elbow = int(np.clip(round(ey * 25.0), -4, 4))
+            sh_step = int(np.clip(2210 - cur[1], -12, 12))
+            nxt = list(cur)
+            nxt[0] = int(np.clip(cur[0] + d_base, self.TRAY_SCAN_BASE_MIN - 80, self.TRAY_SCAN_BASE_MAX + 80))
+            nxt[1] = cur[1] + sh_step
+            nxt[2] = int(np.clip(cur[2] + d_elbow, 2680, 3080))
+            nxt[3] = int(np.clip(cur[3] + d_pitch, 2360, 2780))
+            nxt[5] = self._hold_grip_ticks
+            self._safe_write(nxt, s_pos, speed=520, acc=30)
+            self.status_note = f"叠放中低空精对齐 {dest_zh}: dx={ex:+.2f}, dy={ey:+.2f}"
 
     def _step_tray_placing(self, s_pos: list[int]):
+        is_stack = self.place_target_label != "tray"
+        dest_zh = self._place_target_zh()
+
+        if is_stack:
+            aligned = self._place_aligned_pose or list(self.cmd_pos or s_pos)
+            rel_sh = aligned[1] + 145 + int(self.stack_height_offset)
+            rel_el = aligned[2] - 40
+            rel_pi = aligned[3] + 20
+            rel_roll = aligned[4]
+        else:
+            rel_sh = self.TRAY_RELEASE_SHOULDER + int(self.stack_height_offset)
+            rel_el = self.TRAY_RELEASE_ELBOW
+            rel_pi = self.TRAY_RELEASE_PITCH
+            rel_roll = 2045
+
         if self._tray_place_phase == "lower":
             target = self._clamp_pose([
                 self._tray_place_base,
-                self.TRAY_RELEASE_SHOULDER,
-                self.TRAY_RELEASE_ELBOW,
-                self.TRAY_RELEASE_PITCH,
-                2045,
+                rel_sh,
+                rel_el,
+                rel_pi,
+                rel_roll,
                 self._hold_grip_ticks,
             ])
-            nxt, done = self._move_toward(target, 22)
+            nxt, done = self._move_toward(target, 12 if is_stack else 22)
             nxt[5] = self._hold_grip_ticks
-            self._safe_write(nxt, s_pos, speed=650, acc=40)
+            self._safe_write(nxt, s_pos, speed=420 if is_stack else 650, acc=25 if is_stack else 40)
             if done:
                 self._tray_place_phase = "open"
                 self._tray_open_wait = 0
-                self.status_note = "到达托盘上方，张开夹爪松手..."
+                self.status_note = f"到达 {dest_zh} 正上方，缓慢张开夹爪轻放..."
         elif self._tray_place_phase == "open":
             target = self._clamp_pose([
                 self._tray_place_base,
-                self.TRAY_RELEASE_SHOULDER,
-                self.TRAY_RELEASE_ELBOW,
-                self.TRAY_RELEASE_PITCH,
-                2045,
+                rel_sh,
+                rel_el,
+                rel_pi,
+                rel_roll,
                 2360,
             ])
-            nxt, done = self._move_toward(target, 45)
-            self._safe_write(nxt, s_pos, speed=750, acc=45)
+            nxt, done = self._move_toward(target, 16 if is_stack else 45)
+            self._safe_write(nxt, s_pos, speed=320 if is_stack else 750, acc=20 if is_stack else 45)
             if done:
                 self._tray_open_wait += 1
-                if self._tray_open_wait >= 8:
+                if self._tray_open_wait >= (10 if is_stack else 8):
                     self._tray_place_phase = "lift"
-                    self.status_note = "已松手，平滑抬起回安全位..."
+                    self.status_note = "已轻放松手，垂直平滑抬起..."
         elif self._tray_place_phase == "lift":
+            # Straight vertical lift (base frozen!) so fingers never bump the newly stacked block!
             target = self._tray_carry_target(self._tray_place_base)
             target[5] = 2360
-            nxt, done = self._move_toward(target, 24)
-            self._safe_write(nxt, s_pos, speed=700, acc=45)
+            nxt, done = self._move_toward(target, 18 if is_stack else 24)
+            self._safe_write(nxt, s_pos, speed=580 if is_stack else 700, acc=35 if is_stack else 45)
             if done:
                 self.state = "paused"
-                self.status_note = "已完成！物体已放入可移动托盘。"
+                self.status_note = f"已完成！已将 {OBJECT_LABELS_ZH.get(self.target_label, self.target_label)} 放到 {dest_zh} 上！"
 
     def tick(self):
         if not self.connected:
@@ -1563,10 +1700,10 @@ class UnifiedACTApp:
         btn_grid.columnconfigure(1, weight=1)
 
         cmd_row = tk.Frame(right, bg="#1f2937")
-        cmd_row.pack(fill=tk.X, pady=(0, 8))
-        self.entry_cmd = tk.Entry(cmd_row, bg="#111827", fg="#f9fafb", insertbackground="#ffffff", font=("PingFang SC", 11))
+        cmd_row.pack(fill=tk.X, pady=(0, 6))
+        self.entry_cmd = tk.Entry(cmd_row, bg="#111827", fg="#f9fafb", insertbackground="#ffffff", font=("PingFang SC", 10))
         self.entry_cmd.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
-        self.entry_cmd.insert(0, "抓黄方块")
+        self.entry_cmd.insert(0, "把黄方块叠在蓝方块上")
         self.entry_cmd.bind("<Return>", lambda e: self._on_cmd_submit())
         tk.Button(
             cmd_row,
@@ -1578,6 +1715,29 @@ class UnifiedACTApp:
             padx=8,
             command=self._on_cmd_submit,
         ).pack(side=tk.RIGHT)
+
+        place_row = tk.Frame(right, bg="#1f2937")
+        place_row.pack(fill=tk.X, pady=(0, 6))
+        tk.Label(place_row, text="放置/叠放目标:", fg="#e9d5ff", bg="#1f2937", font=("PingFang SC", 10, "bold")).pack(side=tk.LEFT)
+        self._place_choices = [
+            ("tray", "🟣 花纹托盘 (默认放盘)"),
+            ("blue_cube", "🔵 浅蓝大方块 (推荐叠高高)"),
+            ("blue_bar", "🟦 浅蓝长方体 (叠高高)"),
+            ("red_cube", "🔴 红色小方块 (叠高高)"),
+            ("red_cylinder", "🔴 红色圆柱 (叠高高)"),
+            ("yellow_cube", "🟡 黄色小方块 (叠高高)"),
+            ("brown_cube", "🟤 棕色小方块 (叠高高)"),
+        ]
+        self.place_var = tk.StringVar(value=self._place_choices[0][1])
+        self.cmb_place = ttk.Combobox(
+            place_row,
+            textvariable=self.place_var,
+            values=[zh for _, zh in self._place_choices],
+            state="readonly",
+            font=("PingFang SC", 10),
+        )
+        self.cmb_place.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(6, 0))
+        self.cmb_place.bind("<<ComboboxSelected>>", self._on_place_selected)
 
         tk.Label(right, text="2. 执行与姿态控制", fg="#f3f4f6", bg="#1f2937", font=("PingFang SC", 12, "bold")).pack(
             anchor=tk.W, pady=(2, 5)
@@ -1645,8 +1805,8 @@ class UnifiedACTApp:
         self.v5_opts.pack(fill=tk.X, pady=(0, 4))
 
         pitch_row = tk.Frame(self.v5_opts, bg="#1f2937")
-        pitch_row.pack(fill=tk.X, pady=(0, 4))
-        tk.Label(pitch_row, text="俯视微调(+更低头):", fg="#d1d5db", bg="#1f2937", font=("PingFang SC", 10)).pack(side=tk.LEFT)
+        pitch_row.pack(fill=tk.X, pady=(0, 2))
+        tk.Label(pitch_row, text="俯视微调(+低头):", fg="#d1d5db", bg="#1f2937", font=("PingFang SC", 9)).pack(side=tk.LEFT)
         self.pitch_var = tk.IntVar(value=0)
         tk.Scale(
             pitch_row,
@@ -1659,6 +1819,23 @@ class UnifiedACTApp:
             highlightthickness=0,
             length=170,
             command=lambda v: setattr(self.runner, "scan_pitch_offset", int(float(v))),
+        ).pack(side=tk.RIGHT, fill=tk.X, expand=True)
+
+        stack_row = tk.Frame(self.v5_opts, bg="#1f2937")
+        stack_row.pack(fill=tk.X, pady=(0, 2))
+        tk.Label(stack_row, text="轻放高度(+更低):", fg="#e9d5ff", bg="#1f2937", font=("PingFang SC", 9)).pack(side=tk.LEFT)
+        self.stack_h_var = tk.IntVar(value=0)
+        tk.Scale(
+            stack_row,
+            from_=-150,
+            to=150,
+            orient=tk.HORIZONTAL,
+            variable=self.stack_h_var,
+            bg="#1f2937",
+            fg="#f9fafb",
+            highlightthickness=0,
+            length=170,
+            command=lambda v: setattr(self.runner, "stack_height_offset", int(float(v))),
         ).pack(side=tk.RIGHT, fill=tk.X, expand=True)
 
         self.movable_tray_var = tk.BooleanVar(value=True)
@@ -1862,14 +2039,30 @@ class UnifiedACTApp:
         self._highlight_selected(label)
         self.cmd_q.put(("set_label", label))
 
+    def _on_place_selected(self, event=None):
+        val = self.place_var.get()
+        for key, zh in self._place_choices:
+            if zh == val:
+                self.cmd_q.put(("set_place_label", key))
+                return
+
+    def _set_place_ui(self, label: str):
+        for key, zh in self._place_choices:
+            if key == label:
+                self.place_var.set(zh)
+                break
+        self.cmd_q.put(("set_place_label", label))
+
     def _on_cmd_submit(self):
         text = self.entry_cmd.get().strip()
-        lbl = parse_command_to_label(text)
-        if lbl is None:
-            messagebox.showwarning("无法识别指令", f"未能从「{text}」解析目标，请输入如：抓黄方块 / 抓红圆柱 / 抓蓝长条")
+        pick_lbl, place_lbl = parse_command_to_pick_place(text)
+        if pick_lbl is None:
+            messagebox.showwarning("无法识别指令", f"未能从「{text}」解析抓取目标，请输入如：把黄方块叠在蓝方块上 / 抓红圆柱")
             return
-        self._highlight_selected(lbl)
-        self.cmd_q.put(("set_label", lbl))
+        self._highlight_selected(pick_lbl)
+        self.cmd_q.put(("set_label", pick_lbl))
+        if place_lbl is not None:
+            self._set_place_ui(place_lbl)
         self.cmd_q.put(("start_task", None))
 
     def _on_space(self, event):
@@ -1935,6 +2128,8 @@ class UnifiedACTApp:
                         self.runner.switch_mode(arg)
                     elif cmd == "set_label":
                         self.runner.set_target_label(arg)
+                    elif cmd == "set_place_label":
+                        self.runner.set_place_target_label(arg)
                     elif cmd == "select_v4_obj":
                         self.runner.select_v4_object(arg)
                     elif cmd == "go_home":
@@ -1980,9 +2175,9 @@ class UnifiedACTApp:
             "centering": ("物体视觉伺服居中...", "#38bdf8"),
             "running_v5": (f"v5.2 纯腕部抓取中 ({r.run_elapsed_s:.1f}s)", "#34d399"),
             "running_v4": (f"v4.5 双视角直抓中 ({r.run_elapsed_s:.1f}s)", "#60a5fa"),
-            "tray_scanning": ("持物搜索托盘中...", "#c084fc"),
-            "tray_centering": ("托盘视觉伺服居中...", "#e879f9"),
-            "tray_placing": ("托盘上方下降放盘...", "#4ade80"),
+            "tray_scanning": (f"持物搜索 {r._place_target_zh()} 中...", "#c084fc"),
+            "tray_centering": (f"精细居中 {r._place_target_zh()} 中...", "#e879f9"),
+            "tray_placing": (f"轻放至 {r._place_target_zh()} 中...", "#4ade80"),
             "paused": ("已暂停（保持力矩）", "#fbbf24"),
         }
         st_txt, st_col = state_map.get(r.state, (r.state, "#ffffff"))
@@ -1995,7 +2190,7 @@ class UnifiedACTApp:
         self.lbl_metrics.configure(
             text=f"Mode: {mode_short} | Det: {det_name}\n"
             f"Loop: {r.loop_hz:4.1f} Hz | ACT: {r.infer_ms:4.1f} ms | {r.max_temp_c:2d}°C {r.min_voltage_v:3.1f}V\n"
-            f"Target: {OBJECT_LABELS_ZH.get(r.target_label, r.target_label)}"
+            f"Task: {OBJECT_LABELS_ZH.get(r.target_label, r.target_label)} -> {r._place_target_zh()}"
         )
         if r.student_pos:
             lines = [f"{name}: {val:4d}" for name, val in zip(JOINT_NAMES, r.student_pos)]
